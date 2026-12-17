@@ -131,7 +131,7 @@ def request(tag, amount, status='PENDING'):
 def reset(history=None):
     sent.clear(); dms.clear(); clicks.clear(); hearts.clear()
     f._pending_cashouts.clear()
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
     f._cashout_claims.clear()
     f._ledger.clear()
     f._active_client = FakeUserClient(history) if history is not None else None

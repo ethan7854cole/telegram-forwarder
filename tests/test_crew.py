@@ -28,6 +28,9 @@ import forwarder as f
 
 PICCASO, GAFFER = -5350880041, -5580596463
 MHLARRY, CHIMEREV = -1003894781195, -1002335630148
+# The "other" group for one-group crew, now that @NPR_CA works both chime
+# handling groups: venmo is still not his.
+GVENMO, LVENMO = -5100231154, -1004298140797
 ETHAN, LARRY = f.ETHAN_ID, f.LARRY_ID
 MAY, NPR = 77, 88
 BOTID = 111222
@@ -79,7 +82,7 @@ def check(label, cond, detail=''):
 
 def reset():
     sent.clear(); dms.clear(); copies.clear(); reactions.clear()
-    f._ledger.clear(); f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f._cashout_stopped = False
     # Learned ids, so a DM to any of them would really be delivered here.
     # Without one, "they were not DMed" passes for the wrong reason.
@@ -120,33 +123,43 @@ def test_config():
     check('@NPR_CA is crew on Chime Rev & out no-7',
           [h.lower() for h in f.group_crew(CHIMEREV)] == ['npr_ca'],
           str(f.group_crew(CHIMEREV)))
-    check('and on nothing else', f.group_crew(MHLARRY) == []
-          and f.group_crew(None) == [], str(f.group_crew(MHLARRY)))
+    # The user's call, 2026-12-17: he works MH X LARRY GROUP 2 too.
+    check('and on MH X LARRY GROUP 2',
+          [h.lower() for h in f.group_crew(MHLARRY)] == ['npr_ca'],
+          str(f.group_crew(MHLARRY)))
+    check('the tag line for MH X LARRY GROUP 2 carries all four',
+          all(h in f.crew_mentions(MHLARRY) for h in
+              ('@Maynuddin23', '@MHSUPPORTZONE', '@maynuddin233', '@NPR_CA')),
+          f.crew_mentions(MHLARRY))
+    check('they answer in MH X LARRY GROUP 2 as well',
+          f._is_responder(NPR, 'NPR_CA', MHLARRY) is True)
+    check('and on nothing else', f.group_crew(LVENMO) == []
+          and f.group_crew(None) == [], str(f.group_crew(LVENMO)))
     check('the tag line for Chime Rev carries all four',
           all(h in f.crew_mentions(CHIMEREV) for h in
               ('@Maynuddin23', '@MHSUPPORTZONE', '@maynuddin233', '@NPR_CA')),
           f.crew_mentions(CHIMEREV))
-    check('MH X LARRY GROUP 2 reads exactly as it always did',
-          f.crew_mentions(MHLARRY) == f.CASHOUT_MENTIONS, f.crew_mentions(MHLARRY))
+    check('MH x LARRY VENMO reads exactly as it always did',
+          f.crew_mentions(LVENMO) == f.CASHOUT_MENTIONS, f.crew_mentions(LVENMO))
     check('the Chime Rev crew DM list has all four',
           [h.lower() for h in f.crew_handles(CHIMEREV)]
           == ['maynuddin23', 'mhsupportzone', 'maynuddin233', 'npr_ca'],
           str(f.crew_handles(CHIMEREV)))
     check('and the other list is unchanged',
-          f.crew_handles(MHLARRY) == list(f.CASHOUT_CREW_HANDLES),
-          str(f.crew_handles(MHLARRY)))
+          f.crew_handles(LVENMO) == list(f.CASHOUT_CREW_HANDLES),
+          str(f.crew_handles(LVENMO)))
     check('they answer for their own group',
           f._is_responder(NPR, 'NPR_CA', CHIMEREV) is True)
     check('and count for nothing in the other one',
-          f._is_responder(NPR, 'NPR_CA', MHLARRY) is False)
+          f._is_responder(NPR, 'NPR_CA', LVENMO) is False)
     check('case does not matter', f._is_responder(NPR, 'npr_ca', CHIMEREV) is True)
     check('the standing crew still answer everywhere',
-          f._is_responder(MAY, 'Maynuddin23', MHLARRY)
+          f._is_responder(MAY, 'Maynuddin23', LVENMO)
           and f._is_responder(MAY, 'Maynuddin23', CHIMEREV)
           and f._is_responder(MAY, 'Maynuddin23'))
     check('a stranger is nobody, in either group',
           not f._is_responder(999, 'someone', CHIMEREV)
-          and not f._is_responder(999, 'someone', MHLARRY))
+          and not f._is_responder(999, 'someone', LVENMO))
 
 
 async def test_tagging():
@@ -161,9 +174,15 @@ async def test_tagging():
           str(posted))
 
     reset()
-    await open_request(PICCASO, mid=603)
+    await open_request(PICCASO, mid=609)
     posted = to(MHLARRY)
-    check('a request into MH X LARRY GROUP 2 does not',
+    check('a request into MH X LARRY GROUP 2 tags @NPR_CA too',
+          len(posted) == 1 and '@NPR_CA' in posted[0], str(posted))
+
+    reset()
+    await open_request(GVENMO, mid=603)
+    posted = to(LVENMO)
+    check('a request into MH x LARRY VENMO does not',
           len(posted) == 1 and '@NPR_CA' not in posted[0], str(posted))
     check('and ends exactly as it did before',
           posted and posted[0].endswith(f.CASHOUT_MENTIONS), str(posted))
@@ -185,9 +204,9 @@ async def test_reminders():
           admin and '@NPR_CA' in admin[0], str(admin))
 
     reset()
-    await open_request(PICCASO, mid=605, minutes_ago=45)
+    await open_request(GVENMO, mid=605, minutes_ago=45)
     await run_watchdog()
-    nudges = [t for t in to(MHLARRY) if 'CROSSED' in t]
+    nudges = [t for t in to(LVENMO) if 'CROSSED' in t]
     check('the other group\'s reminders are untouched',
           nudges and not any('@NPR_CA' in t for t in nudges), str(nudges))
     check('and they are not DMed about a group that is not theirs',
@@ -213,8 +232,8 @@ async def test_acknowledging():
           str(to(CHIMEREV)[before:]))
 
     reset()
-    request = await open_request(PICCASO, mid=607)
-    seen = await f.note_cashout_seen(MHLARRY, request['message_id'], NPR, 'NPR_CA')
+    request = await open_request(GVENMO, mid=607)
+    seen = await f.note_cashout_seen(LVENMO, request['message_id'], NPR, 'NPR_CA')
     check('the same reaction in the other group means nothing',
           seen is False and request['seen'] is False)
 

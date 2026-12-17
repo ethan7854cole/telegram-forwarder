@@ -865,7 +865,9 @@ CASHOUT_CREW_HANDLES = _handle_list(
 # stripped out of anything bound for a chime group.
 CASHOUT_GROUP_CREW = _parse_group_crew(os.getenv(
     'CASHOUT_GROUP_CREW',
-    '-1002335630148=NPR_CA'))        # prutok sha - Chime Rev & out no-7 only
+    # prutok sha - Chime Rev & out no-7, and MH X LARRY GROUP 2 since
+    # 2026-12-17 (the user's call: he works that group too and was never tagged)
+    '-1002335630148=NPR_CA,-1003894781195=NPR_CA'))
 
 # Told how a request is progressing rather than that it is stuck: picked up,
 # then completed. Larry sends the screenshot afterwards, so he is the one who
@@ -1418,6 +1420,100 @@ _OUT_AMOUNT_RE = re.compile(r'/out(?:@\w+)?\s+\$?\s*([\d,]+(?:\.\d+)?)', re.I)
 
 # handling chat id -> [request, ...], oldest first
 _pending_cashouts = {}
+
+# Every request the bot has put in front of the crew, keyed by WHEN IT WAS
+# WRITTEN: (handling, tag, amount, epoch second of the original message).
+#
+# The user's rule (2026-12-17): a request is posted to the crew ONCE, never
+# again. Until then the only thing standing between an old request and a
+# second post was _is_duplicate() - 500 keys shared with every payment, so it
+# forgot a request within hours and forgot everything on a restart. An edit
+# then fell through and opened the request afresh. It cost real money three
+# times: alexisgodsby $120 (24 Nov), William-Castillo-62 $130 (11 Dec) and
+# him144 $55 (14 Dec, a request PICCASO had CANCELLED), each paid a second time.
+#
+# The send time is the key because it is the one thing every arrival of the
+# same message agrees on - both input paths, an edit (Telegram keeps the
+# original date), a replay after a reconnect, and the bot's own ❤ coming back
+# as an edit. The message ids do not: both chime groups are basic groups,
+# where the bot and the user account number messages differently. A genuine
+# second request is a NEW message with a later send time, so it still posts.
+#
+# Seeded at boot from the handling groups' history (recover_open_requests), so
+# a restart does not wipe it. 'slack' is how far apart two send times may be
+# and still be the same message: exact when the original was read, wider when
+# only the copy's posting time is known.
+_posted_requests = OrderedDict()
+POSTED_REQUESTS_MEMORY = int(os.getenv('POSTED_REQUESTS_MEMORY', '5000'))
+
+# How old a message may be and still be edited INTO a request that opens one.
+# Typing a request and fixing it seconds later is ordinary; editing a message
+# written days ago is never a new cashout. 0 disables opening from an edit.
+CASHOUT_EDIT_OPEN_MINUTES = int(os.getenv('CASHOUT_EDIT_OPEN_MINUTES', '15'))
+
+# How long after a request was posted an edit to it may still tag the crew.
+# Past this the request is stale - often already paid some other way - and a
+# fresh tag reads as "pay this now". Larry is told instead.
+CASHOUT_EDIT_RETAG_MINUTES = int(os.getenv('CASHOUT_EDIT_RETAG_MINUTES', '30'))
+
+# @staffhelper's own word that a request is called off.
+_STATUS_CANCELLED_RE = re.compile(r'status\s*[:=\-]\s*cancel+ed\b', re.IGNORECASE)
+
+
+def _posted_key(handling, text, sent_at):
+    if sent_at is None:
+        return None
+    return (handling, (request_tag(text or '') or '').lower(),
+            request_amount(text or ''), int(sent_at.timestamp()))
+
+
+def remember_posted(handling, text, sent_at, posted_at, slack=2, source=None,
+                    copy_time=False):
+    """Record that this request is in front of the crew - see _posted_requests.
+
+    copy_time: `sent_at` is the COPY's posting time, read back at boot, not the
+    original's. The original was written at or before it, never after - so
+    only messages up to `slack` seconds EARLIER match, and a genuinely new
+    request sent after the copy is never mistaken for it."""
+    key = _posted_key(handling, text, sent_at)
+    if key is None:
+        return
+    key = key + (source,)
+    _posted_requests[key] = {'posted': posted_at, 'slack': slack, 'source': source,
+                             'copy_time': copy_time}
+    _posted_requests.move_to_end(key)
+    while len(_posted_requests) > POSTED_REQUESTS_MEMORY:
+        _posted_requests.popitem(last=False)
+
+
+def _too_old_to_open(sent_at, now=None):
+    """Was this message written too long ago for an edit to open a request?"""
+    if sent_at is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (now - sent_at).total_seconds() > CASHOUT_EDIT_OPEN_MINUTES * 60
+
+
+def already_posted(handling, text, sent_at, source=None):
+    """The record of this same request having been posted already, or None.
+
+    Per asking group, like the other duplicate guards: GAFFER VENMO and PICCASO
+    VENMO asking for the same thing at the same moment are two cashouts. A copy
+    read back at boot does not say which group asked, so it matches either -
+    refusing a post can be put right by hand, a second payment cannot."""
+    key = _posted_key(handling, text, sent_at)
+    if key is None:
+        return None
+    _, tag, amount, epoch = key
+    for (h, t, a, e, _), seen in reversed(_posted_requests.items()):
+        gap = e - epoch                 # how long after the request it was posted
+        close = (-2 <= gap <= seen['slack'] if seen.get('copy_time')
+                 else abs(gap) <= seen['slack'])
+        if h == handling and t == tag and a == amount and close \
+                and (seen['source'] is None or source is None
+                     or seen['source'] == source):
+            return seen
+    return None
 
 # handling chat id -> {fingerprint: when it was claimed}
 #
@@ -2479,7 +2575,10 @@ async def open_cashout_request(source, text, sent_at, origin_msg_id):
         return
 
     request = _request_record(source, text, origin_msg_id, sent.message_id, now)
+    request['sent_at'] = sent_at
     _pending_cashouts.setdefault(handling, []).append(request)
+    # Posted ONCE - this is what refuses every later arrival of it.
+    remember_posted(handling, text, sent_at, now, source=source)
     # Handover. The request is now on the books, and the check at the top of
     # this function can see it, so the claim has done its job. Releasing here
     # rather than on a clock of its own keeps _pending_cashouts the single
@@ -2616,16 +2715,31 @@ async def update_cashout_request(source, request, text, sent_at):
     request['text'] = text
     request['fingerprint'] = ' '.join((text or '').split()).lower()
 
-    if not rewritten:
-        # The copy is gone or unreachable. Telling the crew to "read it again"
-        # would point at nothing, so send the request itself instead - they
-        # still have to know what changed.
-        print(f"⚠️ [CASHOUT] {chat_name(source)} request was edited but the copy "
-              f"in {chat_name(handling)} could not be rewritten - reposting it",
-              flush=True)
-        sent = await send_group(handling, body)
-        if sent is not None:
-            request['message_id'] = sent.message_id
+    # Never posted again, and never re-tagged once it has gone stale - the
+    # user's rule, 2026-12-17: "if something is pending it should notify
+    # Larry instead of reposting the cashout request". A request still waiting
+    # after half an hour has very often been paid some other way already (by
+    # venmo instead of chime, or by a screenshot with no /out that was booked
+    # by hand), and a fresh tag on the crew reads as "pay this now".
+    age = (datetime.now(timezone.utc) - request['opened']).total_seconds()
+    stale = age > CASHOUT_EDIT_RETAG_MINUTES * 60
+    if not rewritten or stale:
+        why = ("the copy in front of the crew could not be rewritten"
+               if not rewritten else
+               f"it has been pending since {_local_stamp(request['opened'])}")
+        print(f"🛑 [CASHOUT] {chat_name(source)} request edited, {why} - crew "
+              "NOT tagged, Larry told", flush=True)
+        missed = await dm_handles(
+            CASHOUT_PROGRESS_HANDLES,
+            "🛑 A PENDING CASHOUT REQUEST WAS EDITED — CREW NOT TAGGED\n\n"
+            f"Before: {' '.join((before or '').split())[:200]}\n"
+            f"Now: {' '.join((text or '').split())[:200]}\n\n"
+            f"From: {chat_name(source)}\nWaiting in: {chat_name(handling)}\n"
+            f"Why: {why}.\n\n"
+            "Nothing was reposted and the crew were not told. Check whether it "
+            "was already paid before asking anyone to send it.")
+        await warn_unreachable(missed)
+        return
 
     notice = await send_group(handling,
                               cashout_edited_text(before, text, handling),
@@ -2763,6 +2877,81 @@ def cashout_malformed_text(source, text):
             "!! Cashout Request !!\n"
             "Tag name : $CelsoValero88\n"
             "Amount : 150")
+
+
+def _local_stamp(when):
+    return when.astimezone(LOCAL_TZ).strftime('%d %b %H:%M') if when else 'unknown'
+
+
+def _pending_for_tag(handling, text):
+    """Open requests in this handling group for the same tag, oldest first."""
+    tag = (request_tag(text or '') or '').lower()
+    if not tag:
+        return []
+    return [r for r in _pending_cashouts.get(handling, [])
+            if (request_tag(r['text'] or '') or '').lower() == tag]
+
+
+def cashout_repost_refused_text(source, handling, text, sent_at, why, pending):
+    """For Larry: an old request came back and was NOT put in front of the crew."""
+    reason = {
+        'edited': "It was EDITED, long after it was first sent.",
+        'again': "It came in AGAIN (a replay after a restart or reconnect).",
+        'cancelled': "It now says CANCELLED.",
+    }.get(why, why)
+    if pending:
+        first = pending[0]
+        state = (f"PENDING in {chat_name(handling)}: open since "
+                 f"{_local_stamp(first['opened'])}, still waiting on a /out"
+                 + (f" ({len(pending)} open for this tag)" if len(pending) > 1 else ''))
+    else:
+        state = f"Nothing is open for this tag in {chat_name(handling)}."
+    return ("🛑 OLD CASHOUT REQUEST — NOT POSTED AGAIN\n\n"
+            f"{' '.join((text or '').split())[:200]}\n\n"
+            f"From: {chat_name(source)}\n"
+            f"First sent: {_local_stamp(sent_at)}\n"
+            f"{reason}\n\n"
+            f"{state}\n\n"
+            "Nothing was sent to the crew and nothing was booked. If it really "
+            "still needs paying, check whether it was paid already, then post "
+            "it yourself.")
+
+
+# Each refused arrival is told to Larry once, not once per path or per replay.
+_refusals_told = OrderedDict()
+
+
+async def refuse_repost(source, handling, text, sent_at, why, prior=None,
+                        is_edit=False):
+    """Keep an old request away from the crew, and tell Larry when it matters.
+
+    Silent when it is plainly the same request coming back unchanged: the
+    bot's own ❤ arrives as an edit, @staffhelper marks a request COMPLETED,
+    and Telegram re-fires edits for link previews - none of which Larry needs
+    to hear about. Told for everything else: an edit nobody can explain, a
+    CANCELLED, or a replay."""
+    cancelled = bool(_STATUS_CANCELLED_RE.search(text or ''))
+    if cancelled:
+        why = 'cancelled'
+    print(f"🛑 [CASHOUT] {chat_name(source)}: request sent "
+          f"{_local_stamp(sent_at)} came back ({why}) - NOT posted to "
+          f"{chat_name(handling)} again", flush=True)
+    if _STATUS_DONE_RE.search(text or '') and not cancelled:
+        return
+    pending = _pending_for_tag(handling, text)
+    if is_edit and prior is not None and not cancelled and not pending:
+        return
+    told = (source, _posted_key(handling, text, sent_at),
+            ' '.join((text or '').split()))
+    if told in _refusals_told:
+        return
+    _refusals_told[told] = True
+    while len(_refusals_told) > 500:
+        _refusals_told.popitem(last=False)
+    missed = await dm_handles(
+        CASHOUT_PROGRESS_HANDLES,
+        cashout_repost_refused_text(source, handling, text, sent_at, why, pending))
+    await warn_unreachable(missed)
 
 
 def request_tag(text):
@@ -3088,6 +3277,59 @@ async def flag_amount_mismatch(handling, request, text):
     await warn_unreachable(await dm_handles(
         CASHOUT_PROGRESS_HANDLES,
         cashout_shortfall_text(request, handling, asked, paid)))
+
+
+# The customer a /out names: the first word after its figure, when it looks
+# like a tag - a $cashtag, or a word (with or without @) carrying a hyphen,
+# underscore or digit (CelsoValero88, Ryan-Torre-1, @Jennifer-Hand05-19). A plain word ("done", "sent", "Gabriel")
+# is not taken for one, so an ordinary /out is never held over its wording.
+_OUT_TAG_RE = re.compile(r'/out(?:@\w+)?\s+\$?\s*-?[\d,]+(?:\.\d+)?\s+([$@]?[\w.-]+)', re.I)
+
+
+def _out_tag(text):
+    match = _OUT_TAG_RE.search(text or '')
+    if not match:
+        return None
+    word = match.group(1).rstrip('.,')
+    bare = word.lstrip('$@')
+    if len(bare) < 3:
+        return None
+    # The crew sign their own /out ("/out 25 @Maynuddin23 sending now"), and
+    # Ethan or Larry may be named - a person on our side is never a customer.
+    if bare.lower() in _crew_identifiers() or bare.lower() in ADMIN_HANDLES:
+        return None
+    # A $ is always a customer. An @ alone is not: on the chime side it is a
+    # person ("/out 25 @somebrandnewguy handled it"), so an @word - like a bare
+    # word - counts only when it is shaped like a tag. A venmo /out to
+    # @alexisgodsby therefore falls back to the figure, exactly as before.
+    if word[0] == '$' or re.search(r'[-_\d]', bare):
+        return '$' + bare
+    return None
+
+
+def _tag_key(tag):
+    return re.sub(r'[^a-z0-9]', '', (tag or '').lower())
+
+
+def _same_tag(request, named):
+    """Does this open request ask for the customer the /out names?
+
+    Tolerant of how the crew write it - case, $ or @, a missing -1 suffix -
+    because holding back a real /out over spelling strands a cashout."""
+    a, b = _tag_key(request_tag(request.get('text') or '')), _tag_key(named)
+    if not a or not b:
+        return False
+    return a == b or (min(len(a), len(b)) >= 6 and (a.startswith(b) or b.startswith(a)))
+
+
+def _replied_request(queue, reply_to):
+    """The open request a reply points at - itself or one of its reminders."""
+    if not reply_to:
+        return None
+    for request in queue:
+        if request['message_id'] == reply_to or reply_to in request.get('group_notice', []):
+            return request
+    return None
 
 
 def _match_request(queue, reply_to, text=None, strict=False):
@@ -3452,6 +3694,43 @@ async def handle_cashout_reply(handling, text, user_id, username, reply_to,
             await hold_unclear_out(handling, queue, text, message_id,
                                    username, full_name)
             return
+
+    # A /out that NAMES a customer pays that customer - never somebody else's
+    # request (the user's call, 2026-12-17). Before this the figure decided
+    # and, failing that, the oldest open request: on 24 Nov a /out for
+    # Wanda-Campbell-19 (paid on Larry's own order, nothing to do with any
+    # group) settled GAFFER's stale alexisgodsby request, was booked to
+    # GAFFER, and set off the chain that paid alexisgodsby twice. A reply to
+    # the request still decides outright; a /out with no tag is unchanged.
+    named = _out_tag(text)
+    if named and not _replied_request(queue, reply_to):
+        same = [r for r in queue if _same_tag(r, named)]
+        if not same:
+            open_now = ', '.join(
+                f"{request_tag(r['text'] or '') or '?'} "
+                f"{request_amount(r['text'] or '') or 0:,.2f}$" for r in queue)
+            print(f"🏷️ [CASHOUT] /out names {named} but nothing open in "
+                  f"{chat_name(handling)} is for them - not relayed", flush=True)
+            await warn_unreachable(await dm_handles(
+                CASHOUT_ADMIN_HANDLES,
+                f"⚠️ A /out WAS NOT RELAYED from {chat_name(handling)}.\n\n"
+                f"{' '.join(text.split())[:200]}\n\n"
+                f"Sent by {describe_user(username, full_name)}"
+                f"{' on a screenshot' if has_media else ''}. It names {named}, "
+                "but no open request there is for that customer "
+                f"(open: {open_now}) — so it did not settle anyone else's "
+                "request, nothing was sent to the group that asks and nothing "
+                "was booked.\n\n"
+                "If it really pays one of them, reply to that request with /out."))
+            return
+        if request not in same:
+            paid = out_amount(text)
+            request = next((r for r in same
+                            if request_amount(r['text'] or '') == paid), same[0])
+            if shared_handling(handling) and len({r['origin'] for r in same}) > 1:
+                await hold_unclear_out(handling, queue, text, message_id,
+                                       username, full_name)
+                return
     # Normally the group that asked, but a route may send the /out elsewhere.
     out_to = request.get('out_to', request['origin'])
 
@@ -3606,6 +3885,30 @@ async def observe_cashout(chat_id, text, message_id, sent_at,
             missed = await dm_handles(CASHOUT_ADMIN_HANDLES,
                                       cashout_malformed_text(source, text))
             await warn_unreachable(missed)
+            return
+
+        # Posted ONCE, never again - the user's rule, 2026-12-17. However this
+        # request has come back (an edit, a replay, our own ❤ arriving as an
+        # edit, @staffhelper changing its status), if it is the same message it
+        # stays away from the crew and Larry is told instead. See
+        # _posted_requests for the money this cost before.
+        handling = CASHOUT_ROUTES[source]['handling']
+        prior = already_posted(handling, text, sent_at, source)
+        if prior is not None:
+            await refuse_repost(source, handling, text, sent_at,
+                                'edited' if is_edit else 'again', prior, is_edit)
+            return
+        if _STATUS_CANCELLED_RE.search(text):
+            await refuse_repost(source, handling, text, sent_at, 'cancelled',
+                                None, is_edit)
+            return
+        if is_edit and _too_old_to_open(sent_at):
+            # Nothing is open for it and nothing says it was ever posted - but
+            # a message written this long ago being edited is never a new
+            # cashout. Most likely it was posted before the bot's memory of it
+            # began; either way, a person decides.
+            await refuse_repost(source, handling, text, sent_at, 'edited',
+                                None, is_edit)
             return
 
         await open_cashout_request(source, text, sent_at, message_id)
@@ -6602,6 +6905,365 @@ async def _wait_for_pending_cashouts():
     return waited
 
 
+# ---------------------------------------------------------------------------
+# Midnight: close every open request, and Larry's own money for the day
+#
+# The user's call, 2026-12-17. A request left open overnight is the raw
+# material of every double payment found that week: it sits there long after it
+# was paid some other way, the next unrelated /out settles it, and the ❤ that
+# follows brings it back. So nothing is carried into a new day - every open
+# request is closed at CASHOUT_CLEAR_AT and Larry is told which, so a real one
+# is finished by hand rather than by a stale copy.
+#
+# "My money" is the user's own report, separate from GAFFER's and PICCASO's:
+# the payments Larry reacted to (his, taken off their books) and the crew
+# cashouts that were never relayed to any group. Rebuilt from the groups like
+# the daily workbook, so it reads only and a redeploy loses nothing.
+# ---------------------------------------------------------------------------
+
+CASHOUT_CLEAR_AT = os.getenv('CASHOUT_CLEAR_AT', '00:00')      # empty disables
+MYMONEY_ENABLED = os.getenv('MYMONEY_ENABLED', '1') not in ('0', 'false', 'False')
+# How long after a crew /out its relay may land and still count as relayed,
+# and how long after it Larry may book it by hand into a group.
+MYMONEY_RELAY_MINUTES = int(os.getenv('MYMONEY_RELAY_MINUTES', '120'))
+MYMONEY_HAND_HOURS = int(os.getenv('MYMONEY_HAND_HOURS', '24'))
+
+
+def _seconds_until_local(at, now=None):
+    """Seconds to the next HH:MM in LOCAL time."""
+    now = now or datetime.now(timezone.utc)
+    local = now.astimezone(LOCAL_TZ)
+    try:
+        hour, minute = (int(part) for part in at.split(':'))
+    except ValueError:
+        hour, minute = 0, 0
+    target = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= local:
+        target += timedelta(days=1)
+    return (target - local).total_seconds()
+
+
+def cashout_cleared_text(closed):
+    lines = ["🌙 MIDNIGHT — OPEN CASHOUT REQUESTS CLOSED", "",
+             "These were still pending. They are closed now, so none of them "
+             "can be posted to the crew or chased again:", ""]
+    by_group = {}
+    for handling, request in closed:
+        by_group.setdefault(handling, []).append(request)
+    for handling, requests in by_group.items():
+        lines.append(f"{chat_name(handling)}:")
+        for r in requests:
+            amount = request_amount(r['text'] or '')
+            who = (f"picked up by {r['seen_by']}" if r.get('seen_by')
+                   else 'nobody reacted')
+            lines.append(f"  • {request_tag(r['text'] or '') or '?'} — "
+                         f"{f'{amount:,.2f}$' if amount is not None else 'no amount'}"
+                         f" — from {chat_name(r['origin'])}, open since "
+                         f"{_local_stamp(r['opened'])} — {who}")
+        lines.append("")
+    lines.append("If one of them still has to be paid, or was paid without a "
+                 "/out, finish it with your own /out in that group. A crew /out "
+                 "for these will not be relayed any more.")
+    return '\n'.join(lines)
+
+
+async def clear_open_cashouts():
+    """Close every open request, take its live tags back, tell Larry. Returns them."""
+    closed = []
+    reason = 'A cashout request was closed at midnight'
+    tail = "Nothing was booked. Check by hand whether the crew had already sent it."
+    for handling, queue in list(_pending_cashouts.items()):
+        for request in list(queue):
+            queue.remove(request)
+            closed.append((handling, request))
+            # The reminders and the crew's chase all read "still waiting on a
+            # /out" - left behind, they are a live tag on a request that is gone.
+            try:
+                if request.get('group_notice'):
+                    await delete_group_notice(handling, request, reason=reason, tail=tail)
+                if request.get('crew_notice'):
+                    await delete_crew_notice(request, reason=reason, tail=tail)
+            except Exception as e:
+                print(f"⚠️ [MIDNIGHT] could not take back the chase for a closed "
+                      f"request in {chat_name(handling)}: {e}", flush=True)
+    print(f"🌙 [MIDNIGHT] closed {len(closed)} open cashout request(s)", flush=True)
+    if closed:
+        missed = await dm_handles(CASHOUT_PROGRESS_HANDLES, cashout_cleared_text(closed))
+        await warn_unreachable(missed)
+    return closed
+
+
+# Larry's "/out -30" - a booking taken back off a group's Total Out.
+_OUT_REVERSAL_RE = re.compile(r'/out(?:@\w+)?\s+-\s*\$?\s*([\d,]+(?:\.\d+)?)', re.I)
+
+
+def _larry_reacted(msg):
+    """Did Larry (or Ethan) react to this payment - is it the user's own money?
+
+    chosen_order is set on a reaction the READING account made, and the user
+    account is Larry's, so it sees his reactions even in the channel and where
+    Telegram lists nobody. _retraction_mark() adds Ethan's, and the 👎 the bot
+    leaves for an /undo, which is how Larry retracts in venmo."""
+    reactions = getattr(msg, 'reactions', None)
+    for result in (getattr(reactions, 'results', None) or []):
+        if getattr(result, 'chosen_order', None) is not None:
+            return True
+    return _retraction_mark(msg) == 'admin'
+
+
+def _sender_username(msg):
+    return getattr(getattr(msg, 'sender', None), 'username', None)
+
+
+async def build_my_money(client, day):
+    """The user's own money for one Nepal day. Reads only.
+
+    A cashout is THEIRS, not the user's, if it reached ANY group - relayed by
+    the bot or booked by hand by Larry - and that means any of the four, not
+    just the group on its own route: Thumper81 was paid in Chime Rev and booked
+    by hand into CHIME PICCASO. Matching is one-to-one and global, so one
+    booking can never be claimed by two payouts: first every /out takes a relay
+    on its own route, then what is left is looked for in every group."""
+    start, end = _report_window(day)
+    out = {'day': day, 'groups': [], 'unreadable': []}
+    live = [(h, asking) for h, asking in _CASHOUT_HANDLERS.items()
+            if not all(route_paused(a) for a in asking)]
+
+    # Every group money can be booked into, read once.
+    relays, by_hand, reversals = [], [], []
+    for group in {g for _, asking in live for g in asking}:
+        t_rows = await _report_scan(client, group, start,
+                                    end + timedelta(hours=MYMONEY_HAND_HOURS))
+        if t_rows is None:
+            out['unreadable'].append(chat_name(group))
+            continue
+        for m in t_rows:
+            text = m.raw_text or ''
+            if not _OUT_CMD_RE.search(text):
+                continue
+            entry = {'at': m.date, 'amount': out_amount(text), 'group': group,
+                     'tag': _out_tag(text), 'id': (group, m.id)}
+            taken_back = _OUT_REVERSAL_RE.search(text)
+            if _sender_id(m) in LEDGER_ADMINS and taken_back:
+                reversals.append({'at': m.date, 'group': group, 'id': (group, m.id),
+                                  'amount': _to_float(taken_back.group(1))})
+            elif _sender_id(m) == BOT_ID:
+                relays.append(entry)
+            elif _sender_id(m) in LEDGER_ADMINS:
+                by_hand.append(entry)
+
+    payouts = []
+    for handling, asking in live:
+        rows = await _report_scan(client, handling, start, end)
+        if rows is None:
+            out['unreadable'].append(chat_name(handling))
+            continue
+        deposits = []
+        for m in rows:
+            text = m.raw_text or ''
+            amount = parse_received_amount(text)
+            if amount is None or 'received' not in text.lower() or not _larry_reacted(m):
+                continue
+            payer = _REPORT_FROM_RE.search(text)
+            deposits.append({'at': m.date, 'amount': amount,
+                             'from': payer.group(1).strip().rstrip('.') if payer else '?'})
+        group = {'handling': handling, 'asking': asking, 'deposits': deposits,
+                 'unrelayed': []}
+        out['groups'].append(group)
+        for m in rows:
+            text = m.raw_text or ''
+            sender = getattr(m, 'sender', None)
+            if (not _OUT_CMD_RE.search(text) or _sender_id(m) == BOT_ID
+                    or _sender_id(m) in LEDGER_ADMINS or getattr(sender, 'bot', False)):
+                continue
+            amount = out_amount(text)
+            if amount is None or amount <= 0:
+                continue
+            payouts.append({'at': m.date, 'amount': amount, 'tag': _out_tag(text),
+                            'text': ' '.join(text.split())[:60], 'group': group,
+                            'by': _sender_username(m) or str(_sender_id(m)),
+                            'reached': None, 'how': None})
+
+    used = set()
+
+    def claim(payout, pool, window, groups=None):
+        for r in sorted(pool, key=lambda r: abs((r['at'] - payout['at']).total_seconds())):
+            if r['id'] in used or r['amount'] != payout['amount']:
+                continue
+            if groups is not None and r['group'] not in groups:
+                continue
+            if payout['tag'] and r['tag'] and _tag_key(payout['tag']) != _tag_key(r['tag']):
+                continue
+            if not -5 <= (r['at'] - payout['at']).total_seconds() <= window:
+                continue
+            used.add(r['id'])
+            return r
+        return None
+
+    payouts.sort(key=lambda p: p['at'])
+    for p in payouts:                   # pass 1: its own route's relay
+        hit = claim(p, relays, MYMONEY_RELAY_MINUTES * 60, set(p['group']['asking']))
+        if hit is not None:
+            p['reached'], p['how'] = hit['group'], 'relayed'
+    for p in payouts:                   # pass 2: anywhere else, by the bot or by hand
+        if p['reached'] is not None:
+            continue
+        hit = claim(p, relays, MYMONEY_RELAY_MINUTES * 60)
+        if hit is not None:
+            p['reached'], p['how'] = hit['group'], 'relayed'
+            continue
+        hit = claim(p, by_hand, MYMONEY_HAND_HOURS * 3600)
+        if hit is not None:
+            p['reached'], p['how'] = hit['group'], 'booked by hand'
+    for p in payouts:                   # relayed, then taken back by Larry: his
+        if p['how'] != 'relayed':
+            continue
+        back = next((r for r in reversals if r['id'] not in used
+                     and r['group'] == p['reached'] and r['amount'] == p['amount']
+                     and 0 <= (r['at'] - p['at']).total_seconds()
+                     <= MYMONEY_HAND_HOURS * 3600), None)
+        if back is not None:
+            used.add(back['id'])
+            p['reached'], p['how'] = None, 'taken back'
+    for p in payouts:
+        ordinary = (p['how'] == 'relayed' and p['reached'] in p['group']['asking'])
+        if ordinary:
+            continue                    # relayed home as normal - not in this report
+        p['group']['unrelayed'].append({
+            'at': p['at'], 'amount': p['amount'], 'text': p['text'], 'by': p['by'],
+            'booked_to': chat_name(p['reached']) if p['reached'] else None,
+            'how': p['how']})
+    for g in out['groups']:
+        g['unrelayed'].sort(key=lambda u: u['at'])
+        g.pop('asking', None)
+    return out
+
+
+def my_money_text(report, closed=None):
+    money = lambda v: f"${v:,.2f}"
+    lines = [f"💰 YOUR MONEY — {report['day'].strftime('%d %b %Y')}", ""]
+    dep_total = dep_n = mine_total = mine_n = hand_total = hand_n = 0
+    lines.append("❤ PAYMENTS YOU REACTED TO (yours, off their books)")
+    for g in report['groups']:
+        if not g['deposits']:
+            continue
+        subtotal = sum(d['amount'] for d in g['deposits'])
+        lines.append(f"{chat_name(g['handling'])}: {len(g['deposits'])} = {money(subtotal)}")
+        for d in g['deposits']:
+            lines.append(f"  {_hhmm(d['at'])}  {money(d['amount'])}  {d['from']}")
+        dep_total += subtotal
+        dep_n += len(g['deposits'])
+    if not dep_n:
+        lines.append("  none")
+    lines += ["", "📤 CASHOUTS NOT RELAYED ON THEIR OWN ROUTE"]
+    for g in report['groups']:
+        if not g['unrelayed']:
+            continue
+        lines.append(f"{chat_name(g['handling'])}:")
+        for u in g['unrelayed']:
+            note = (f"  → {u.get('how') or 'booked by hand'} to {u['booked_to']} (theirs)"
+                    if u['booked_to'] else
+                    ("  → relayed, then taken back by you" if u.get('how') == 'taken back'
+                     else ''))
+            lines.append(f"  {_hhmm(u['at'])}  {money(u['amount'])}  "
+                         f"{u['text']}  (@{u['by']}){note}")
+            if u['booked_to']:
+                hand_total += u['amount']; hand_n += 1
+            else:
+                mine_total += u['amount']; mine_n += 1
+    if not (mine_n or hand_n):
+        lines.append("  none")
+    lines += ["",
+              f"Your payments in: {dep_n} = {money(dep_total)}",
+              f"Your cashouts out (not booked to any group): {mine_n} = {money(mine_total)}",
+              f"Net for you: {money(dep_total - mine_total)}"]
+    if hand_n:
+        lines.append(f"Reached another group (theirs, not yours): {hand_n} = "
+                     f"{money(hand_total)}")
+    if closed is not None:
+        lines.append(f"Open requests closed at midnight: {len(closed)}")
+    if report['unreadable']:
+        lines += ["", "⚠️ Could not read: " + ', '.join(report['unreadable'])
+                  + " — those figures are missing, not zero."]
+    return '\n'.join(lines)
+
+
+async def send_my_money(client, day, closed=None, to=None):
+    report = await build_my_money(client, day)
+    text = my_money_text(report, closed)
+    if to is not None:
+        for part in split_message(text):
+            await send_group(to, part)
+        return report
+    for part in split_message(text):
+        missed = await dm_handles(CASHOUT_PROGRESS_HANDLES, part)
+        await warn_unreachable(missed)
+    return report
+
+
+async def midnight_loop():
+    """At CASHOUT_CLEAR_AT: close every open request, then Larry's money report."""
+    if not CASHOUT_CLEAR_AT:
+        print("🌙 [MIDNIGHT] clearing disabled", flush=True)
+        return
+    print(f"🌙 [MIDNIGHT] open requests close at {CASHOUT_CLEAR_AT} Nepal time",
+          flush=True)
+    while True:
+        await asyncio.sleep(_seconds_until_local(CASHOUT_CLEAR_AT))
+        day = (datetime.now(timezone.utc).astimezone(LOCAL_TZ)
+               - timedelta(minutes=5)).date()
+        closed = None
+        try:
+            closed = await clear_open_cashouts()
+        except Exception as e:
+            print(f"❌ [MIDNIGHT] clearing failed: {e}", flush=True)
+            await notify_admin(f"⚠️ Closing the open cashout requests at midnight "
+                               f"failed: {e}")
+        if MYMONEY_ENABLED:
+            try:
+                if _active_client is None:
+                    await notify_admin("⚠️ Your money report could not be built: the "
+                                       "user account is not connected. Use /mymoney "
+                                       "once it is back.")
+                else:
+                    await send_my_money(_active_client, day, closed)
+            except Exception as e:
+                print(f"❌ [MYMONEY] {day} failed: {e}", flush=True)
+                await notify_admin(f"⚠️ Your money report for {day} failed: {e}\n\n"
+                                   "Try /mymoney to rebuild it.")
+        await asyncio.sleep(90)         # never fire twice for one midnight
+
+
+@bot.message_handler(commands=['mymoney'])
+async def mymoney_command(message):
+    """/mymoney, /mymoney yesterday, /mymoney 2026-12-16 - private, Ethan and Larry."""
+    user_id = getattr(message.from_user, 'id', None)
+    if user_id not in LEDGER_ADMINS or message.chat.id != user_id:
+        return
+    if _active_client is None:
+        await send_group(user_id, "⚠️ The user account is not connected, so the "
+                                  "groups cannot be read right now.")
+        return
+    parts = (message.text or '').split()
+    argument = parts[1].lower() if len(parts) > 1 else ''
+    today = datetime.now(timezone.utc).astimezone(LOCAL_TZ).date()
+    if argument in ('', 'today'):
+        day = today
+    elif argument in ('yesterday', 'y'):
+        day = today - timedelta(days=1)
+    else:
+        try:
+            day = datetime.strptime(argument, '%Y-%m-%d').date()
+        except ValueError:
+            await send_group(user_id, "Use /mymoney, /mymoney yesterday or "
+                                      "/mymoney 2026-12-16.")
+            return
+    try:
+        await send_my_money(_active_client, day, to=user_id)
+    except Exception as e:
+        await send_group(user_id, f"⚠️ Could not build your money report: {e}")
+
+
 async def daily_report_loop():
     """One workbook a day, at REPORT_AT local time."""
     if not REPORT_ENABLED:
@@ -7407,6 +8069,9 @@ async def recover_ledgers(client):
 # relayed, booked and hearted as normal. Ethan and Larry get one DM listing
 # what came back, which is what makes re-opening on the evidence safe.
 CASHOUT_RECOVER_HOURS = float(os.getenv('CASHOUT_RECOVER_HOURS', '24'))
+# How far before a copy its original may have been sent and still be the same
+# request - the copy is posted within seconds, so this is generous.
+CASHOUT_RECOVER_SLACK_SECONDS = int(os.getenv('CASHOUT_RECOVER_SLACK_SECONDS', '180'))
 CASHOUT_RECOVER_SCAN_LIMIT = int(os.getenv('CASHOUT_RECOVER_SCAN_LIMIT', '400'))
 
 
@@ -7491,6 +8156,13 @@ async def recover_open_requests(client):
         # are supergroups, where Telegram does attribute the bot's posts to it.
         copies = [m for m in handling_rows
                   if _sender_id(m) == BOT_ID and is_cashout_request(m.raw_text or '')]
+        # Everything the bot already put in front of the crew, settled or not,
+        # so a replay or an edit after this restart cannot post it again - see
+        # _posted_requests. Only the copy's own time is known here, and a copy
+        # goes up within seconds of its original, hence the wider slack.
+        for copy in copies:
+            remember_posted(handling, copy.raw_text or '', copy.date, copy.date,
+                            slack=CASHOUT_RECOVER_SLACK_SECONDS, copy_time=True)
         if not copies:
             continue
 
@@ -8085,7 +8757,7 @@ async def main():
     await notify_admin('Bot is ONLINE. Use /help to see all commands.')
     await asyncio.gather(run_bot(), run_userbot(), idle_watchdog(),
                          cashout_watchdog(), daily_report_loop(),
-                         return_exceptions=True)
+                         midnight_loop(), return_exceptions=True)
 
 
 if __name__ == '__main__':

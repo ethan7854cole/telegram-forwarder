@@ -35,7 +35,7 @@ def check(label, cond, detail=''):
 
 
 def reset():
-    sent.clear(); f._ledger.clear(); f._seen_messages.clear()
+    sent.clear(); f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear()
     f._pending_cashouts.clear(); f._idle_state.clear()
 
 
@@ -206,7 +206,7 @@ async def main():
     # -- dedup + id-variant helpers unchanged --------------------------------
     check('id variants unchanged', f._id_variants(-1002335630148) == [-2335630148])
     check('rule key still resolves by variant', f.resolve_rule_key(-2335630148) == -1002335630148)
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
     check('dedup still works', f._is_duplicate(('x', 1)) is False and f._is_duplicate(('x', 1)) is True)
 
     print()

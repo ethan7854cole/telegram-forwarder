@@ -78,7 +78,7 @@ def check(label, cond, detail=''):
 
 def reset():
     sent.clear(); dms.clear(); copies.clear()
-    f._ledger.clear(); f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f._cashout_stopped = False
     f._user_ids.update({'ethannxxxx': ETHAN, 'larryyxx': LARRY,
                         'maynuddin23': MAY, 'npr_ca': NPR})

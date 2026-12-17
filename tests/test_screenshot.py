@@ -94,15 +94,15 @@ def reset():
     sent.clear(); dms.clear(); copies.clear(); forwards.clear(); reactions.clear()
     copy_kwargs.clear()
     f._pending_cashouts.clear()
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
     f._cashout_claims.clear()
     f._ledger.clear()
     f.bot.fail_copy = False
 
 
-async def open_request(chime=PICCASO, mid=901):
+async def open_request(chime=PICCASO, mid=901, tag='jenny-buhr', amount=25):
     now = datetime.now(timezone.utc)
-    await f.observe_cashout(chime, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 25', mid, now,
+    await f.observe_cashout(chime, f'!! Cashout Request !!\nTag name : ${tag}\nAmount : {amount}', mid, now,
                             user_id=42)
     sent.clear()                       # drop the forward into the handling group
 
@@ -285,7 +285,9 @@ async def main():
 
     # What must NOT be touched: the cashtag is the whole point of the message.
     reset()
-    await open_request()
+    # The request is for that customer: since 2026-12-17 a /out naming a
+    # different one does not settle it at all.
+    await open_request(tag='Hawkins-Floral-Decor', amount=120)
     await answer(MHLARRY, '/out 120\n$Hawkins-Floral-Decor', mid=926)
     cap = copies[0][3] if copies else ''
     check('a cashtag is left alone', '$Hawkins-Floral-Decor' in cap, cap)

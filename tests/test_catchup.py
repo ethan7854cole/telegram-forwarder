@@ -89,7 +89,7 @@ def delivered_copy(src_text, ledger_in, ledger_out):
 
 
 async def run(source_msgs, target_msgs, ledger=None, source=MHLARRY, target=PICCASO):
-    sent.clear(); f._ledger.clear(); f._seen_messages.clear()
+    sent.clear(); f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear()
     if ledger:
         f._ledger[target] = ledger
     client = FakeClient({source: source_msgs, target: target_msgs})
@@ -152,7 +152,7 @@ async def main():
     check('human posts are not swept up', out == [], f"{len(out)} sent")
 
     # -- an unreadable target is skipped, never guessed ---------------------
-    sent.clear(); f._ledger.clear(); f._seen_messages.clear()
+    sent.clear(); f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear()
     client = FakeClient({MHLARRY: [Msg(700, payment(8, 100.0, 20.0), 5, src_bot)]})
     original = dict(f.FORWARD_RULES)
     f.FORWARD_RULES.clear(); f.FORWARD_RULES[MHLARRY] = [PICCASO]

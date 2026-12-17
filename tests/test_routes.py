@@ -32,7 +32,7 @@ def check(label, cond, detail=''):
 def use_routes(spec):
     """Swap in a route table exactly as the env var would produce it."""
     sent.clear(); reactions.clear(); f._ledger.clear()
-    f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f.CASHOUT_ROUTES.clear()
     f.CASHOUT_ROUTES.update(f._parse_cashout_routes(spec))
     f._CASHOUT_HANDLERS.clear()

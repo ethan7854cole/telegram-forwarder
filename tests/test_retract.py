@@ -83,7 +83,7 @@ def check(label, cond, detail=''):
 def reset(opening=(100.0, 20.0)):
     sent.clear(); deleted.clear(); user_deleted.clear(); dms.clear()
     replies.clear(); user_sent.clear()
-    f._ledger.clear(); f._delivered.clear(); f._seen_messages.clear()
+    f._ledger.clear(); f._delivered.clear(); f._seen_messages.clear(); f._posted_requests.clear()
     f._anon_admin_cache.clear()
     f.bot.fail_send = f.bot.fail_delete = False
     if opening:

@@ -74,7 +74,7 @@ def check(label, cond, detail=''):
 
 def reset():
     sent.clear(); dms.clear(); reactions.clear(); deleted.clear()
-    f._pending_cashouts.clear(); f._seen_messages.clear(); f._cashout_claims.clear()
+    f._pending_cashouts.clear(); f._seen_messages.clear(); f._posted_requests.clear(); f._cashout_claims.clear()
     f._ledger.clear()
     for chat in (GVENMO, PVENMO, GAFFER):
         f.ledger_commit(chat, (1000.0, 0.0))

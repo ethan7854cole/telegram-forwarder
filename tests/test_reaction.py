@@ -42,7 +42,7 @@ def check(label, cond, detail=''):
 
 def reset():
     sent.clear(); dms.clear(); f._ledger.clear()
-    f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f._user_ids.update(f_user_seed)
 
 

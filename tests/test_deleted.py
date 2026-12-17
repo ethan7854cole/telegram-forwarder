@@ -61,7 +61,7 @@ def check(label, cond, detail=''):
 
 def reset():
     sent.clear(); dms.clear(); deleted.clear(); reactions.clear(); f._ledger.clear()
-    f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     react_error[0] = None; delete_error[0] = None
     f.USERBOT_SEND = False; f._active_client = None
     f._user_ids.update({'ethannxxxx': ETHAN, 'larryyxx': LARRY})

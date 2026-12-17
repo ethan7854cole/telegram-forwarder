@@ -54,7 +54,7 @@ def check(label, cond, detail=''):
 def reset():
     sent.clear(); reactions.clear(); dms.clear()
     f._pending_cashouts.clear()
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
 
 
 async def main():
@@ -145,7 +145,10 @@ async def main():
     await f.observe_cashout(PICCASO, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 120', 934, now, user_id=42)
     f._pending_cashouts[MHLARRY][0]['opened'] -= timedelta(
         seconds=f.CASHOUT_DEDUP_SECONDS + 1)
-    await f.observe_cashout(PICCASO, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 120', 935, now, user_id=42)
+    # A request asked for again later is a later MESSAGE, so it carries a later
+    # send time - which is what the post-once guard tells it apart by.
+    later = now + timedelta(seconds=f.CASHOUT_DEDUP_SECONDS + 1)
+    await f.observe_cashout(PICCASO, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 120', 935, later, user_id=42)
     check('the same request asked for again later is a real second one',
           len(sent) == 2, str(sent))
 
@@ -156,7 +159,8 @@ async def main():
                             user_id=77, username='Maynuddin23')
     check('the first is closed by its /out', MHLARRY not in f._pending_cashouts)
     sent.clear()
-    await f.observe_cashout(PICCASO, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 120', 938, now, user_id=42)
+    await f.observe_cashout(PICCASO, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 120', 938,
+                            now + timedelta(minutes=5), user_id=42)
     check('an identical request after the first is settled still posts',
           len(sent) == 1, str(sent))
 

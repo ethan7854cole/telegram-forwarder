@@ -54,7 +54,7 @@ def check(label, cond, detail=''):
 
 
 def reset():
-    sent.clear(); dms.clear(); f._seen_messages.clear()
+    sent.clear(); dms.clear(); f._seen_messages.clear(); f._posted_requests.clear()
 
 
 async def mention(chat_id, text, mid=100, uid=77, username='someguy',

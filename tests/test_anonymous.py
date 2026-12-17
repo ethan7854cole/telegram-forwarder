@@ -85,7 +85,7 @@ f._active_client = None
 def reset(admins=None):
     sent.clear(); dms.clear()
     f._anon_admin_cache.clear()
-    f._pending_cashouts.clear(); f._seen_messages.clear()
+    f._pending_cashouts.clear(); f._seen_messages.clear(); f._posted_requests.clear()
     f._cashout_claims.clear(); f._ledger.clear()
     f._cashout_stopped = False
     f.bot.admins = admins if admins is not None else {LVENMO: VENMO_ADMINS,

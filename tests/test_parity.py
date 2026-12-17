@@ -40,7 +40,7 @@ def check(label, cond, detail=''):
 
 def reset():
     sent.clear(); dms.clear(); reactions.clear(); f._ledger.clear()
-    f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f._user_ids['larryyxx'] = LARRY
     # A learned crew id, so a crew DM would actually be delivered here. Without
     # one, "the crew were not DMed" passes for the wrong reason.

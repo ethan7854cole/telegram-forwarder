@@ -83,7 +83,7 @@ def check(label, cond, detail=''):
 
 def reset():
     sent.clear(); dms.clear(); edits.clear(); deleted.clear()
-    f._ledger.clear(); f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f._cashout_stopped = False
     FakeBot.fail_edit = False
     f._user_ids.update({'ethannxxxx': ETHAN, 'larryyxx': LARRY,
@@ -98,15 +98,21 @@ def dm_to(user_id):
     return [t for c, t, _ in dms if c == user_id]
 
 
+def sent_time(mid):
+    """Each test message is its own message, written at its own moment - and
+    an edit keeps that moment, exactly as Telegram does."""
+    return NOW + timedelta(minutes=mid)
+
+
 async def open_request(origin, mid=801, text='!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 200'):
-    await f.observe_cashout(origin, text, mid, NOW, user_id=STRANGER,
+    await f.observe_cashout(origin, text, mid, sent_time(mid), user_id=STRANGER,
                             username='someone')
     handling = f.CASHOUT_ROUTES[origin]['handling']
     return f._pending_cashouts[handling][0]
 
 
-async def edit_request(origin, mid, text, sent_at=NOW):
-    await f.observe_cashout(origin, text, mid, sent_at, user_id=STRANGER,
+async def edit_request(origin, mid, text, sent_at=None):
+    await f.observe_cashout(origin, text, mid, sent_at or sent_time(mid), user_id=STRANGER,
                             username='someone', is_edit=True)
 
 
@@ -391,17 +397,33 @@ async def test_the_notice_goes_when_the_out_lands():
 
 async def test_nothing_open():
     reset()
-    await f.observe_cashout(GAFFER, 'hello there', 808, NOW, user_id=STRANGER,
+    fresh = datetime.now(timezone.utc)
+    await f.observe_cashout(GAFFER, 'hello there', 808, fresh, user_id=STRANGER,
                             username='someone')
     sent.clear(); edits.clear()
 
-    # Edited INTO a request: this has to open one, as it always did.
-    await edit_request(GAFFER, 808, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 90')
+    # Edited INTO a request a moment after it was typed: this still opens one.
+    await edit_request(GAFFER, 808, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 90',
+                       sent_at=fresh)
     check('a message edited into a request opens one',
           len(f._pending_cashouts.get(CHIMEREV, [])) == 1,
           str(f._pending_cashouts))
     check('and is posted, not edited', len(to(CHIMEREV)) == 1 and edits == [],
           str(to(CHIMEREV)) + str(edits))
+
+    # ...but a message written long ago is never a new cashout (2026-12-17).
+    reset()
+    old = datetime.now(timezone.utc) - timedelta(days=4)
+    await f.observe_cashout(GAFFER, 'hello there', 830, old, user_id=STRANGER,
+                            username='someone')
+    sent.clear(); edits.clear(); dms.clear()
+    await edit_request(GAFFER, 830, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 90',
+                       sent_at=old)
+    check('an OLD message edited into a request opens nothing',
+          not f._pending_cashouts.get(CHIMEREV) and to(CHIMEREV) == [],
+          str(to(CHIMEREV)))
+    check('and Larry is told instead',
+          any('NOT POSTED AGAIN' in t for t in dm_to(LARRY)), str(dms))
 
     # Already paid: out of the queue, ❤ on it, money gone.
     reset()
@@ -433,7 +455,7 @@ async def test_no_double_fire():
 
     # Telegram re-fires an edit when it attaches a link preview.
     edits.clear(); sent.clear()
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
     await edit_request(GAFFER, 811, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 400')
     check('an edit that changed nothing is ignored',
           edits == [] and to(CHIMEREV) == [], str(edits) + str(to(CHIMEREV)))
@@ -462,15 +484,13 @@ async def test_the_copy_is_gone():
 
     await edit_request(GAFFER, 813, '!! Cashout Request !!\nTag name : $jenny-buhr\nAmount : 350')
     posted = [t for t in to(CHIMEREV)]
-    check('an unreachable copy is reposted rather than dropped',
-          len(posted) == 2, str(posted))
-    check('the repost carries the new request',
-          posted and 'Amount : 350' in posted[0], str(posted))
-    check('and the request now points at it',
-          request['message_id'] != old_copy, str(request['message_id']))
-    check('the notice replies to the new copy',
-          [r for c, _, r in sent if c == CHIMEREV][-1] == request['message_id'],
-          str(sent))
+    # The user's rule, 2026-12-17: a request is posted once, never again.
+    check('an unreachable copy is NOT reposted',
+          posted == [], str(posted))
+    check('the request keeps its copy', request['message_id'] == old_copy,
+          str(request['message_id']))
+    check('and Larry is told instead',
+          any('CREW NOT TAGGED' in t for t in dm_to(LARRY)), str(dms))
 
 
 async def test_paused_stays_silent():

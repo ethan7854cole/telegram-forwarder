@@ -143,7 +143,7 @@ def check(label, cond, detail=''):
 def reset():
     sent.clear(); dms.clear(); copies.clear(); bot_hearts.clear(); user_hearts.clear()
     f._pending_cashouts.clear()
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
     f._cashout_claims.clear()
     f._ledger.clear()
     f._cashout_stopped = False
@@ -341,7 +341,15 @@ async def main():
                   for c, t, r in sent), str(sent))
     to_chime = [(t, r) for c, t, r in sent if c == GAFFER]
     check('the note back to the chime group is NOT a reply by the account\'s id',
-          to_chime and all(r is None for _, r in to_chime), str(to_chime))
+          all(r is None for _, r in to_chime), str(to_chime))
+    # A recovered request has been waiting since before the restart, so an
+    # edit to it is stale: the crew are not tagged again, Larry is told
+    # (2026-12-17 - "notify larry instead of reposting the cashout request").
+    check('the crew are not re-tagged over a recovered request',
+          not any(c == CHIMEREV and 'HAS BEEN EDITED' in t for c, t, r in sent),
+          str(sent))
+    check('Larry is told instead',
+          any(c == LARRY and 'CREW NOT TAGGED' in t for c, t, r in dms), str(dms))
 
     f._active_client = None
     print()

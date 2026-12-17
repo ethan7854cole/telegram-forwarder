@@ -51,6 +51,11 @@ class FakeBot:
     async def set_message_reaction(self, *a, **k):
         return True
 
+    async def edit_message_text(self, text, chat_id=None, message_id=None, **kw):
+        # Editing the copy in place is the normal path for an edited request;
+        # since 2026-12-17 a copy that cannot be edited is never reposted.
+        return FakeMsg(message_id)
+
 
 class User:
     def __init__(self, uid, first=None, last=None, username=None, bot=False):
@@ -88,7 +93,7 @@ def seed():
 def reset():
     sent.clear(); dms.clear()
     f._pending_cashouts.clear()
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
     f._cashout_claims.clear()
     f._ledger.clear()
     f._cashout_stopped = False

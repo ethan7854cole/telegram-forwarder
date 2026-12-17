@@ -79,7 +79,7 @@ def check(label, cond, detail=''):
 
 def reset(paused=()):
     sent.clear(); dms.clear(); replies.clear()
-    f._ledger.clear(); f._seen_messages.clear(); f._pending_cashouts.clear()
+    f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f._cashout_stopped = False
     f.RESUMED_CHATS.clear()
     f.set_paused_chats(paused)

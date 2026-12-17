@@ -43,7 +43,7 @@ class M:
 
 
 def setup(chat=PICCASO, tin=1000.0, tout=200.0):
-    sent.clear(); f._ledger.clear(); f._seen_messages.clear(); f._pending_cashouts.clear()
+    sent.clear(); f._ledger.clear(); f._seen_messages.clear(); f._posted_requests.clear(); f._pending_cashouts.clear()
     f._ledger[chat] = {'in': tin, 'out': tout}
 
 

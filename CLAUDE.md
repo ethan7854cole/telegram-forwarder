@@ -20,7 +20,7 @@ tests/test.sh cashout           # only matching suites
 `tests/test.sh` picks an interpreter that has the packages (see the note on
 `python3` under Gotchas) and builds `.venv` only if none does.
 
-1887 checks across 43 suites, all stubbed — nothing touches Telegram, the
+1951 checks across 44 suites, all stubbed — nothing touches Telegram, the
 network, or the live groups. They cover the pre-existing behaviour as well as
 the new, so they are the guard against a change quietly altering something that
 already worked.
@@ -59,7 +59,7 @@ reaction or `/undo` retracts.
 requests back, crew tagged and chased, `/out` relayed and booked, a ❤ on the
 request, a mention watch on both groups and its own row in the daily report —
 the same shape as the chime pair. The standing three are its crew;
-`@NPR_CA` is not, being Chime Rev only. Deliberately NOT the same: no idle
+`@NPR_CA` is not, being Chime Rev and MH X LARRY GROUP 2 only. Deliberately NOT the same: no idle
 "no payments here" prompts, because venmo is for payment notifications and
 nothing else. `MH x LARRY VENMO` joined `BOT_ONLY_SOURCES` with the route —
 the moment a group also handles cashouts, people talk in it, and a pasted
@@ -206,6 +206,9 @@ nothing.
   "Chatter is not traffic". It opens no request and forwards no payment.
 - **An edited request updates the one in flight; it never opens a second.**
   See "A request that changes after it was sent".
+- **A request is posted to the crew ONCE, never again** — not on an edit, a
+  replay, a restart, or our own ❤ coming back as an edit. Larry is told
+  instead. See "Posted once, never again".
 
 ## The escalation ladder
 
@@ -304,7 +307,7 @@ into and the group the `/out` comes back from.
 | Who | Where | Config |
 |---|---|---|
 | the standing three | all three routes | `CASHOUT_MENTIONS` and friends |
-| `@NPR_CA` (prutok sha) | Chime Rev & out no-7 **only** | `CASHOUT_GROUP_CREW=-1002335630148=NPR_CA` |
+| `@NPR_CA` (prutok sha) | Chime Rev & out no-7 **and MH X LARRY GROUP 2** (since 2026-12-17) | `CASHOUT_GROUP_CREW=-1002335630148=NPR_CA,-1003894781195=NPR_CA` |
 
 Everything that treats crew reads one of three lookups, so there is no second
 list to forget: `crew_mentions(handling)` for the tag line, `crew_handles(
@@ -313,7 +316,7 @@ handling)` for whether an acknowledgement counts.
 
 - **A group with nobody of its own reads byte for byte as it always did.**
   `crew_mentions()` falls back to exactly `CASHOUT_MENTIONS`, and pinning that
-  is what `test_crew.py` does for MH X LARRY GROUP 2.
+  is what `test_crew.py` does for MH x LARRY VENMO.
 - **They count only where they work.** Their reaction in the other handling
   group acknowledges nothing — that would stop the chase for people who never
   saw the request — and they are never DMed about it either.
@@ -829,10 +832,10 @@ what to pay is worse than saying nothing.
   still has to reach the crew — a request that quietly stops being one is
   exactly what they must not miss. The request stays open for a person to
   settle; the bot does not decide that a rewording is a cancellation.
-- **It falls through when nothing is open**, which is what lets a message
-  edited *into* a request open one, as it always did. A request already **paid**
-  is out of the queue and is left completely alone — re-tagging the crew over it
-  could only ask them to pay it twice.
+- **It falls through when nothing is open**, which lets a message edited
+  *into* a request open one — but only a message written in the last
+  `CASHOUT_EDIT_OPEN_MINUTES` (15) that was never posted. Anything else is
+  refused; see "Posted once, never again".
 - **The ladder is not restarted and an acknowledgement is not taken back.** The
   ladder runs on absolute minutes from `opened`, and the money has been waiting
   since then however often the wording moved. Replaying rungs already past would
@@ -843,9 +846,12 @@ what to pay is worse than saying nothing.
 - **The notice joins `group_notice`**, so it is taken back with the reminders
   when the `/out` lands — a live tag on the crew that outlives its cashout is
   how somebody pays twice.
-- **If the copy cannot be rewritten** (deleted, too old) the request is
-  **reposted** and `message_id` re-pointed. "Read it again" must never point at
-  nothing.
+- **If the copy cannot be rewritten** (deleted, too old) the request is **not**
+  reposted (2026-12-17) — Larry is DMed `CREW NOT TAGGED` instead.
+- **A request pending longer than `CASHOUT_EDIT_RETAG_MINUTES` (30)** is not
+  re-tagged when edited: the copy is rewritten silently and Larry is DMed. A
+  request still waiting after half an hour has very often been paid some other
+  way, and a fresh tag reads as "pay this now".
 - **Ethan AND Larry are DMed**, on `CASHOUT_ADMIN_HANDLES` rather than the
   progress list. Submitted / picked up / completed are a cashout going normally,
   where Ethan has nothing to do; a request rewritten while the crew are holding
@@ -1352,6 +1358,87 @@ Exceptions instead.
 - `openpyxl` is the only new dependency, and a **missing** one degrades to CSV
   rather than losing the report.
 
+## Posted once, never again
+
+**The user's rule, 2026-12-17: a request goes in front of the crew ONCE.** Until
+then the only thing standing between an old request and a second post was
+`_is_duplicate()` — 500 keys shared with every payment, so it forgot a request
+within hours and forgot everything on a restart. An edit then fell through the
+source branch and opened the request afresh. It cost money three times, each
+paid a second time by the crew:
+
+| When | Request | How it came back |
+|---|---|---|
+| 24 Nov | alexisgodsby $120 | paid by venmo, chime request left open; Wanda's `/out 30` settled it, our ❤ came back as an edit |
+| 11 Dec | William-Castillo-62 $130 | paid with "130 Tag" (no `/out`), booked by hand; Katie's `/out 50` settled it, the requester's edit re-opened it |
+| 14 Dec | him144 $55 | never paid; @staffhelper marked the 2-week-old request CANCELLED |
+
+`_posted_requests` records every request posted, keyed by **when it was
+written** — (handling, tag, amount, send second) — because the send time is
+the one thing every arrival of a message agrees on: both input paths, an edit
+(Telegram keeps the original date), a replay, our own ❤. Message ids do not —
+both chime groups are basic groups. A genuine new request is a later message,
+so it still posts. Per asking group, like the other guards.
+
+- **Seeded at boot** from the handling groups' history in
+  `recover_open_requests()`, with `copy_time=True`: only the copy's posting
+  time is known, and the original was written at or before it, never after.
+- **Refused before opening:** already posted; says `Status : CANCELLED`; or an
+  edit to a message older than `CASHOUT_EDIT_OPEN_MINUTES` (15).
+- **Larry is DMed** `OLD CASHOUT REQUEST — NOT POSTED AGAIN` with what is
+  pending for that tag — **except** when it is plainly our own echo: an edit of
+  a request we posted, unchanged status, nothing pending for the tag; or
+  `Status : COMPLETED` (our own button press). Once per arrival.
+- The open-request edit path is covered above ("A request that changes").
+
+## A /out naming a customer pays that customer
+
+**Since 2026-12-17 a `/out` whose tag matches no open request settles
+nothing** — `_out_tag()`, `_same_tag()` in `handle_cashout_reply()`. Before,
+the figure decided and then the oldest request: on 24 Nov Wanda's `/out 30`
+(paid on Larry's own order) settled GAFFER's stale alexisgodsby request, was
+booked to GAFFER, and set off the chain that paid alexisgodsby twice. It is
+now not relayed, not booked, and both admins get `A /out WAS NOT RELAYED …
+It names $X, but no open request there is for that customer`.
+
+- **A reply to the request (or one of its reminders) still decides outright.**
+- **A tag is a `$cashtag`, or a word shaped like one** (hyphen, digit or
+  underscore — `Ryan-Torre-1`, `CelsoValero88`, `@Jennifer-Hand05-19`). A plain
+  word or a bare `@name` is not: on the chime side an `@` is a person, and the
+  crew sign their own `/out`. A crew or admin handle is never a tag. An
+  untagged `/out` matches by figure exactly as before.
+- **Tolerant matching:** case, `$`/`@`, and a missing `-1` suffix (prefix match
+  from 6 characters) — holding a real `/out` over spelling strands a cashout.
+- Among several open for the tag, the figure picks; in the shared venmo group
+  a tag open in both groups is held as before (`hold_unclear_out()`).
+
+## Midnight: every open request is closed
+
+**`clear_open_cashouts()` at `CASHOUT_CLEAR_AT` (00:00 Nepal; empty disables)**
+— the user's call, 2026-12-17. A request left open overnight is the raw
+material of every double payment above, so nothing is carried into a new day.
+Each open request is removed, its reminders and the crew's chase DM taken back,
+and Larry gets one DM listing what was pending. Nothing is posted in any group.
+A crew `/out` for one of them afterwards is not relayed (the usual `WAS NOT
+RELAYED` DM); Larry finishes it with his own `/out`. The daily report's
+wait-for-pending finds the queue empty and goes straight out.
+
+## Your money (Larry's own report)
+
+**`midnight_loop()` DMs Larry `💰 YOUR MONEY` for the day just ended**, and
+`/mymoney [yesterday|YYYY-MM-DD]` rebuilds any day in a private chat. Separate
+from GAFFER's and PICCASO's books: the payments Larry reacted to in the
+handling groups (`_larry_reacted()`: his own reaction via `chosen_order` — the
+user account is his — plus Ethan's and the bot's `/undo` mark), and the crew
+cashouts that did not go home on their own route. The user's rule: **if it
+reached ANY group it is theirs** — relayed by the bot, or booked by hand by
+Larry within `MYMONEY_HAND_HOURS` (24), into any of the four groups (Thumper81
+was paid in Chime Rev and booked by hand into CHIME PICCASO). Matching is
+global and one-to-one: every `/out` first takes a relay on its own route, then
+what is left is looked for everywhere, with tags compared when both carry one.
+A relay Larry took back with `/out -N` counts as his (Wanda $30, 24 Nov).
+Rebuilt from the groups, reads only. `MYMONEY_ENABLED=0` turns it off.
+
 ## The deploy changeover
 
 Railway boots the replacement container before the outgoing one has gone, so
@@ -1474,6 +1561,7 @@ cashout requests.
 | `tests/test_crew.py` | Crew who work one handling group and count for nothing in the other |
 | `tests/test_chatter.py` | Ethan or Larry tagging the crew opens nothing and forwards nothing |
 | `tests/test_reqedit.py` | An edited request updates the copy in flight and re-tags the crew |
+| `tests/test_repost.py` | Posted once, never again — the three real losses replayed; a /out pays only its own customer; midnight clear; your money report |
 | `tests/test_msgcmd.py` | `/del` and `/edit`: who may, what is refused, and the ledger guard |
 | `backfill.py` | Manual one-off backfill, separate from the boot sweep |
 | `telethon_login.py` | Generates a `TELETHON_SESSION`; `--deploy` for Railway |

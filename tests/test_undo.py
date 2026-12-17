@@ -78,7 +78,7 @@ f._active_client = None
 
 def reset():
     sent.clear(); dms.clear(); deleted.clear(); reactions.clear()
-    f._ledger.clear(); f._delivered.clear(); f._seen_messages.clear()
+    f._ledger.clear(); f._delivered.clear(); f._seen_messages.clear(); f._posted_requests.clear()
     f._anon_admin_cache.clear()
     f.bot.fail_react = False
     for chat in (GAFFER, GVENMO):

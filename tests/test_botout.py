@@ -69,7 +69,7 @@ def check(label, cond, detail=''):
 def reset():
     sent.clear(); dms.clear(); reactions.clear()
     f._pending_cashouts.clear()
-    f._seen_messages.clear()
+    f._seen_messages.clear(); f._posted_requests.clear()
     f._cashout_claims.clear()
     f._ledger.clear()
 
