@@ -26,7 +26,7 @@ import forwarder as f
 
 PICCASO, GAFFER = -5350880041, -5580596463
 MHLARRY, CHIMEREV = -1003894781195, -1002335630148
-GVENMO, LVENMO = -5100231154, -1004298140797
+GVENMO, LVENMO = -5306739731, -1004298140797   # PICCASO VENMO since 2026-12-18
 ETHAN, LARRY = f.ETHAN_ID, f.LARRY_ID
 
 sent, dms = [], []
@@ -197,7 +197,7 @@ async def main():
             'from Priya (venmo_lead)')
     await f.observe_cashout(GVENMO, vreq, 920, now, user_id=502, username='venmo_lead')
     copy = [t for c, t in sent if c == LVENMO]
-    check('the venmo copy names nobody from GAFFER VENMO',
+    check('the venmo copy names nobody from PICCASO VENMO',
           copy and 'priya' not in copy[0].lower() and 'venmo_lead' not in copy[0].lower(),
           str(copy))
     check('and keeps the venmo tag', copy and '@michelle-surman-2' in copy[0], str(copy))

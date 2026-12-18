@@ -19,7 +19,7 @@ import forwarder as f
 
 PICCASO, GAFFER = -5350880041, -5580596463
 MHLARRY, CHIMEREV = -1003894781195, -1002335630148
-GVENMO, VENMO_SRC = -5100231154, -1004298140797
+GVENMO, VENMO_SRC = -5306739731, -1004298140797   # PICCASO VENMO since 2026-12-18
 LARRY, ETHAN, CREW = f.LARRY_ID, f.ETHAN_ID, 555
 
 sent, documents, failures = [], [], []
@@ -115,7 +115,7 @@ async def main():
           pairs[GAFFER]['handling'] == CHIMEREV, str(pairs.get(GAFFER)))
     check('CHIME PICCASO is paired with MH X LARRY GROUP 2',
           pairs[PICCASO]['handling'] == MHLARRY, str(pairs.get(PICCASO)))
-    check('GAFFER VENMO is paired with MH x LARRY VENMO',
+    check('PICCASO VENMO is paired with MH x LARRY VENMO',
           pairs[GVENMO]['handling'] == VENMO_SRC, str(pairs.get(GVENMO)))
     check('and the venmo pair really is two ends of one route',
           pairs[GVENMO]['paired'] is True, str(pairs.get(GVENMO)))

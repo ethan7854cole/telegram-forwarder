@@ -56,22 +56,25 @@ class M:
 async def main():
     now = datetime.now(timezone.utc)
 
-    # -- VENMO goes to GAFFER VENMO and PICCASO VENMO -----------------------
-    # Fed to GAFFER VENMO only from 2026-08-18; PICCASO VENMO was put back on
-    # 2026-10-14 at the user's request, knowing one payment then moves both
-    # groups' books. test_shared.py covers the cashout side of that.
+    # -- VENMO goes to PICCASO VENMO only ------------------------------------
+    # Both from 2026-10-14; since 2026-12-18 venmo is piccaso only, the user's
+    # call. GAFFER VENMO gets nothing and its books do not move.
     reset()
     f._ledger[GVENMO] = {'in': 50.0, 'out': 5.0}
     f._ledger[PVENMO] = {'in': 300.0, 'out': 40.0}
     await f.process_incoming(VENMO, 'You received $10.00\nTotal In: 50\nTotal Out: 5',
                              'test', from_bot=True, sent_at=now)
-    check('VENMO forwards to GAFFER VENMO and PICCASO VENMO',
-          sorted(c for c, _ in sent) == sorted([GVENMO, PVENMO]), str(sent))
-    check('once each', len(sent) == 2, str(sent))
-    check('each group books it on its own figures',
-          f.ledger_snapshot(GVENMO) == (60.0, 5.0)
+    check('VENMO forwards to PICCASO VENMO only',
+          [c for c, _ in sent] == [PVENMO], str(sent))
+    check('once', len(sent) == 1, str(sent))
+    check('PICCASO VENMO books it, GAFFER VENMO does not move',
+          f.ledger_snapshot(GVENMO) == (50.0, 5.0)
           and f.ledger_snapshot(PVENMO) == (310.0, 40.0),
           f"{f.ledger_snapshot(GVENMO)} {f.ledger_snapshot(PVENMO)}")
+    check('GAFFER VENMO asks for no cashouts', GVENMO not in f.CASHOUT_ROUTES)
+    check('MH x LARRY VENMO is no longer shared', not f.shared_handling(VENMO))
+    check('GAFFER VENMO keeps its books and redaction',
+          GVENMO in f.LEDGER_CHATS and GVENMO in f.REDACTED_CHATS)
 
     # -- PICCASO VENMO's books -----------------------------------------------
     # Kept through the months it was not fed, and still. Its figures are

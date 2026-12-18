@@ -20,7 +20,7 @@ tests/test.sh cashout           # only matching suites
 `tests/test.sh` picks an interpreter that has the packages (see the note on
 `python3` under Gotchas) and builds `.venv` only if none does.
 
-1951 checks across 44 suites, all stubbed — nothing touches Telegram, the
+1946 checks across 44 suites, all stubbed — nothing touches Telegram, the
 network, or the live groups. They cover the pre-existing behaviour as well as
 the new, so they are the guard against a change quietly altering something that
 already worked.
@@ -38,13 +38,11 @@ Payments travel outward. Cashout requests travel back.
 ```
 MH X LARRY GROUP 2   --"You received"------>  CHIME PICCASO      (Total In  ↑)
 Chime Rev & out no-7 --"You received"------>  CHIME GAFFER       (Total In  ↑)
-MH x LARRY VENMO     --"You received"------>  GAFFER VENMO       (Total In  ↑)
-                                       +-->  PICCASO VENMO      (Total In  ↑)
+MH x LARRY VENMO     --"You received"------>  PICCASO VENMO      (Total In  ↑)
 
 CHIME PICCASO  --"CASHOUT REQUEST"-------->  MH X LARRY GROUP 2
 CHIME GAFFER   --"CASHOUT REQUEST"-------->  Chime Rev & out no-7
-GAFFER VENMO   --"CASHOUT REQUEST"-------->  MH x LARRY VENMO
-PICCASO VENMO  --"CASHOUT REQUEST"-------->  MH x LARRY VENMO   (shared - see below)
+PICCASO VENMO  --"CASHOUT REQUEST"-------->  MH x LARRY VENMO   (GAFFER VENMO off - see below)
         ^                                            |
         +--------------- /out --------------------- +   (Total Out ↑, ❤ on the request)
 ```
@@ -65,18 +63,24 @@ nothing else. `MH x LARRY VENMO` joined `BOT_ONLY_SOURCES` with the route —
 the moment a group also handles cashouts, people talk in it, and a pasted
 notification must never be booked as a fresh deposit.
 
-**MH x LARRY VENMO feeds GAFFER VENMO and PICCASO VENMO** (2026-10-14, the
-user's call). It fanned out to both until 2026-08-18, then fed GAFFER VENMO
-only because one payment moved two groups' books — which is now intended again:
-one venmo payment raises **both** groups' Total In, and an undo takes it back
-off both. `FEED_STARTED` stops the boot sweep back-filling PICCASO VENMO with
-the payments it missed while unfed (to `catch_up()` they all look "missing").
-`FORMER_TARGETS` is empty again.
+**Venmo is PICCASO VENMO only** (2026-12-18, the user's call). MH x LARRY
+VENMO feeds PICCASO VENMO alone, and PICCASO VENMO is the only group asking for
+cashouts there. **GAFFER VENMO is off entirely** — out of `FORWARD_RULES` and
+`CASHOUT_ROUTES`, and in `FORMER_TARGETS`, so its books stay readable and
+recoverable and anything posted there is still redacted. History: both groups
+until 2026-08-18, GAFFER VENMO only until 2026-10-14, both until 2026-12-18.
+Putting GAFFER VENMO back means re-adding it to both tables **and** a
+`FEED_STARTED` stamp, or the boot sweep back-fills (and books) what it missed.
+`/group` cannot do this: naming either venmo group takes the whole shared route.
 
-### One handling group, two groups asking
+### One handling group, two groups asking — DORMANT since 2026-12-18
 
-**PICCASO VENMO asks for cashouts in MH x LARRY VENMO too** — the first handling
-group serving two. `_CASHOUT_HANDLERS` maps a handling group to a LIST of
+Nothing is shared while venmo is piccaso only; the code below stays for when
+GAFFER VENMO returns, and `test_shared.py` wires it back in for itself to keep
+it working. `/help` only mentions it while a handling group is shared.
+
+**PICCASO VENMO asked for cashouts in MH x LARRY VENMO alongside GAFFER VENMO**
+— the first handling group serving two. `_CASHOUT_HANDLERS` maps a handling group to a LIST of
 asking groups; `shared_handling()` says when there is more than one. The user's
 rule: a request is remembered with the group that asked, and its `/out` goes
 back to THAT group, **never the other one**.
@@ -1089,8 +1093,8 @@ the start-up health check says so.
   else's `/undo` is left alone. Pinned by `tests/test_undo.py`.
 - **Every route's source** (`RETRACT_SOURCES`) since 2026-10-14. If Railway
   sets `RETRACT_SOURCES` itself, that value replaces the default in the code
-  and has to list all three. An undo in MH x LARRY VENMO comes off both venmo
-  groups.
+  and has to list all three. An undo in MH x LARRY VENMO comes off PICCASO
+  VENMO (only, since 2026-12-18).
 - **Post, commit, delete — in that order.** The message being deleted is itself
   one of the messages `recover_ledgers()` reads back, so the correction has to
   publish both totals *first*. A delete that fails then still leaves the
@@ -1186,7 +1190,7 @@ when — and only when — **every** anonymous admin in that chat is Ethan or La
   member switching anonymity on does not inherit Larry's standing for long.
 
 Pinned by `tests/test_anonymous.py` (including an anonymous `/out` going all the
-way to GAFFER VENMO's books) and `tests/test_retract.py` 4c.
+way to PICCASO VENMO's books) and `tests/test_retract.py` 4c.
 
 ## Recovering open requests
 

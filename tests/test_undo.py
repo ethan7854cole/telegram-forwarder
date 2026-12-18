@@ -24,7 +24,7 @@ import forwarder as f
 
 CHIMEREV, GAFFER = -1002335630148, -5580596463
 MHLARRY, PICCASO = -1003894781195, -5350880041
-LVENMO, GVENMO = -1004298140797, -5100231154
+LVENMO, GVENMO = -1004298140797, -5306739731   # PICCASO VENMO since 2026-12-18
 ETHAN, LARRY, CREW, OWNER = f.ETHAN_ID, f.LARRY_ID, 77, 6030387329
 BOT = 8614082158
 ANON_BOT = 1087968824
@@ -115,7 +115,7 @@ async def main():
     vcopy = copy_id(GVENMO)
     sent.clear()
     await f.undo_command(undo(LVENMO, LARRY, reply_to=700))
-    check('the copy in GAFFER VENMO is deleted', (GVENMO, vcopy) in deleted,
+    check('the copy in PICCASO VENMO is deleted', (GVENMO, vcopy) in deleted,
           str(deleted))
     check('and 200 comes back off its Total In',
           f.ledger_snapshot(GVENMO) == (11172.44, 2745.0),
@@ -128,7 +128,7 @@ async def main():
     check('the /undo itself is removed from the group', (LVENMO, 9000) in deleted,
           str(deleted))
     check('Larry is told privately what happened',
-          any('Undone: 200.00$' in t and 'GAFFER VENMO' in t for t in said(LARRY)),
+          any('Undone: 200.00$' in t and 'PICCASO VENMO' in t for t in said(LARRY)),
           str(dms))
     check('nothing is posted in MH x LARRY VENMO',
           not any(c == LVENMO for c, _ in sent), str(sent))

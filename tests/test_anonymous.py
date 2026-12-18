@@ -26,7 +26,8 @@ from telebot.types import Update
 
 import forwarder as f
 
-GVENMO, LVENMO = -5100231154, -1004298140797
+# PICCASO VENMO: since 2026-12-18 the only venmo group (was GAFFER VENMO).
+GVENMO, LVENMO = -5306739731, -1004298140797
 CHIMEREV = -1002335630148
 ETHAN, LARRY, CREW, OWNER = f.ETHAN_ID, f.LARRY_ID, 77, 6030387329
 BOT = 8614082158
@@ -136,15 +137,13 @@ async def main():
           str(vars(msg.from_user)))
     check('as a person, not a bot', msg.from_user.is_bot is False)
     # The interaction, not just the unit: his /out with nothing open is the
-    # admin's. Since 2026-10-14 two groups ask in MH x LARRY VENMO, so with
-    # nothing open there is no telling which one it pays - it is held and the
-    # admins are told, rather than guessed into either group's books.
-    check('his /out is taken as the admin\'s - told it was not relayed',
-          any('NOT relayed' in t and 'cannot tell which' in t for _, t in dms),
-          str(dms))
-    check('and reaches neither venmo group',
-          not any(c in (GVENMO, -5306739731) for c, _ in sent), str(sent))
-    check('nor books anything', f.ledger_snapshot(GVENMO)[1] == 0.0,
+    # admin's, and since 2026-12-18 only PICCASO VENMO asks in MH x LARRY
+    # VENMO, so it is force-completed there - relayed and booked.
+    check('his /out is taken as the admin\'s - completed by hand',
+          any('completed by hand' in t for _, t in dms), str(dms))
+    check('and reaches PICCASO VENMO',
+          any(c == GVENMO and t == '/out 25' for c, t in sent), str(sent))
+    check('and is booked there', f.ledger_snapshot(GVENMO)[1] == 25.0,
           str(f.ledger_snapshot(GVENMO)))
 
     # -- 2. ONLY Ethan and Larry --------------------------------------------
@@ -152,7 +151,7 @@ async def main():
     msg = (await dispatch(update(LVENMO, '/out 25', sender_chat=LVENMO)))[0]
     check('not when a crew member is anonymous there too',
           msg.from_user.id == ANON_BOT, str(msg.from_user.id))
-    check('so nothing reaches GAFFER VENMO',
+    check('so nothing reaches PICCASO VENMO',
           not any(c == GVENMO for c, _ in sent), str(sent))
     check('and nothing is booked', f.ledger_snapshot(GVENMO) == (0.0, 0.0),
           str(f.ledger_snapshot(GVENMO)))

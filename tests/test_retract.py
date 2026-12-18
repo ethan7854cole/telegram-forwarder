@@ -22,7 +22,7 @@ import forwarder as f
 
 CHIMEREV, GAFFER = -1002335630148, -5580596463      # the retractable route
 MHLARRY, PICCASO = -1003894781195, -5350880041      # the one that is not
-LVENMO, GVENMO = -1004298140797, -5100231154        # retractable since 2026-09-24
+LVENMO, GVENMO = -1004298140797, -5306739731        # retractable since 2026-09-24
 ETHAN, LARRY = f.ETHAN_ID, f.LARRY_ID
 STRANGER = 999
 
@@ -229,21 +229,21 @@ async def main():
 
     # -- 4b. the venmo route retracts exactly like the chime one -------------
     # Added 2026-09-24: reacting in MH x LARRY VENMO takes the copy out of
-    # GAFFER VENMO and the amount back off its Total In.
+    # PICCASO VENMO and the amount back off its Total In.
     reset()
     f.ledger_commit(GVENMO, (100.0, 20.0))
     await forward(source=LVENMO, mid=503)
     check('the venmo payment is forwarded', any(c == GVENMO for c, _, _ in sent),
           str(sent))
-    check('and booked on GAFFER VENMO', f.ledger_snapshot(GVENMO)[0] == 115.0,
+    check('and booked on PICCASO VENMO', f.ledger_snapshot(GVENMO)[0] == 115.0,
           str(f.ledger_snapshot(GVENMO)))
     vcopy = [i for c, _, i in sent if c == GVENMO][0]
     sent.clear()
     did = await f.retract_payment(LVENMO, 503, ETHAN)
     check('reacting in MH x LARRY VENMO retracts it', did is True)
-    check('GAFFER VENMO Total In is back', f.ledger_snapshot(GVENMO)[0] == 100.0,
+    check('PICCASO VENMO Total In is back', f.ledger_snapshot(GVENMO)[0] == 100.0,
           str(f.ledger_snapshot(GVENMO)))
-    check('GAFFER VENMO Total Out is untouched', f.ledger_snapshot(GVENMO)[1] == 20.0,
+    check('PICCASO VENMO Total Out is untouched', f.ledger_snapshot(GVENMO)[1] == 20.0,
           str(f.ledger_snapshot(GVENMO)))
     check('the venmo copy is deleted', deleted == [(GVENMO, vcopy)], str(deleted))
     check('the correction reads like /add -15 there',
@@ -283,7 +283,7 @@ async def main():
     await f.on_request_reaction(anon_reaction(LVENMO, 505))
     check('an anonymous Larry reaction retracts in venmo',
           deleted == [(GVENMO, vcopy)], str(deleted))
-    check('and takes it back off GAFFER VENMO Total In',
+    check('and takes it back off PICCASO VENMO Total In',
           f.ledger_snapshot(GVENMO)[0] == 100.0, str(f.ledger_snapshot(GVENMO)))
 
     # A crew member who is ALSO anonymous could be the one who reacted.

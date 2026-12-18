@@ -18,7 +18,7 @@ import forwarder as f
 
 PICCASO, GAFFER = -5350880041, -5580596463
 MHLARRY, CHIMEREV = -1003894781195, -1002335630148
-VENMO, VENMO_SRC = -5100231154, -1004298140797
+VENMO, VENMO_SRC = -5306739731, -1004298140797   # PICCASO VENMO since 2026-12-18
 ETHAN, LARRY = f.ETHAN_ID, f.LARRY_ID
 BOTID = 111222
 
@@ -99,12 +99,11 @@ async def main():
         check(f'{f.chat_name(chat)} is watched', len(alerts()) == 2, str(dms))
 
     # -- 3. ...and nowhere else ----------------------------------------------
-    # PICCASO VENMO asks for cashouts since 2026-10-14, so it is watched like
-    # GAFFER VENMO now.
+    # GAFFER VENMO asks for nothing since 2026-12-18, so it is not watched.
     reset()
-    await mention(-5306739731, 'ping @ethannxxxx', mid=300)
-    check('PICCASO VENMO is watched now it asks for cashouts', len(alerts()) == 2,
-          str(dms))
+    await mention(-5100231154, 'ping @ethannxxxx', mid=300)
+    check('GAFFER VENMO is not watched now venmo is piccaso only',
+          len(alerts()) == 0, str(dms))
 
     # A group on no cashout route at all is not watched.
     reset()

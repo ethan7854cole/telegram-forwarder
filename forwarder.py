@@ -61,19 +61,21 @@ FORWARD_RULES = {
     -1003894781195: [-5350880041],
     # Chime Rev & out no-7 -> CHIME GAFFER
     -1002335630148: [-5580596463],
-    # MH x LARRY VENMO -> GAFFER VENMO and PICCASO VENMO
+    # MH x LARRY VENMO -> PICCASO VENMO
     #
-    # Both, again, since 2026-10-14 - the user's call. It fanned out to both
-    # until 2026-08-18, then fed GAFFER VENMO only. One venmo payment moves BOTH
-    # groups' Total In, and an undo takes it back off both. FEED_STARTED keeps
-    # the boot sweep from back-filling what PICCASO VENMO missed meanwhile.
+    # PICCASO VENMO only since 2026-12-18 - the user's call: venmo runs for
+    # piccaso alone, payments AND cashouts, and GAFFER VENMO is off entirely
+    # (see FORMER_TARGETS). It fanned out to both until 2026-08-18, fed GAFFER
+    # VENMO only until 2026-10-14, and both again until today. Putting GAFFER
+    # VENMO back means adding it here AND to CASHOUT_ROUTES, with a
+    # FEED_STARTED stamp so the boot sweep does not back-fill what it missed.
     #
     # The source was -5339749243 until 2026-08-18. That group was RE-CREATED,
     # and a new group gets a new id even under the same name with the same
     # people in it, so the old id resolved to nothing and every venmo payment
     # went unforwarded for half an hour with only a console line to show for
     # it. warn_missing_sources() now says so out loud.
-    -1004298140797: [-5100231154, -5306739731],
+    -1004298140797: [-5306739731],
 }
 
 # Sources where ONLY bot messages may be forwarded, never humans. Messages from
@@ -368,9 +370,11 @@ TARGET_CHATS = {t for targets in FORWARD_RULES.values() for t in targets}
 
 # Groups the bot still keeps for, though nothing is routed to them any more.
 # What a group stops getting is FORWARDS - not its books and not its rules.
-# PICCASO VENMO sat here from 2026-08-18 until it was fed again on 2026-10-14;
-# TARGET_CHATS covers it now.
-FORMER_TARGETS = set()
+# PICCASO VENMO sat here from 2026-08-18 until it was fed again on 2026-10-14.
+# GAFFER VENMO since 2026-12-18, when venmo became piccaso only: its books stay
+# readable (/add, /out, /set, recovery) and anything posted there stays
+# redacted, but nothing is forwarded to it and it asks for no cashouts.
+FORMER_TARGETS = {-5100231154}
 
 # When a target started (or started again) receiving forwards. catch_up() never
 # hands such a group anything older: the sweep reads back up to
@@ -751,7 +755,8 @@ CASHOUT_ROUTES = _parse_cashout_routes(os.getenv(
     'CASHOUT_ROUTES',
     '-5350880041:-1003894781195,'        # CHIME PICCASO -> MH X LARRY GROUP 2
     '-5580596463:-1002335630148,'        # CHIME GAFFER  -> Chime Rev & out no-7
-    '-5100231154:-1004298140797,'        # GAFFER VENMO  -> MH x LARRY VENMO
+    # GAFFER VENMO -> MH x LARRY VENMO was here until 2026-12-18: venmo is
+    # piccaso only now, so MH x LARRY VENMO is no longer a shared handling group.
     '-5306739731:-1004298140797'))       # PICCASO VENMO -> MH x LARRY VENMO
 
 # Reverse lookup, for recognising a message posted in a handling group: every
@@ -5070,13 +5075,15 @@ async def help_command(message):
         "original request there gets a ❤.\n"
         "A /out with nothing pending is ignored.\n"
         "\n"
-        "MH x LARRY VENMO answers BOTH venmo groups. Each\n"
-        "/out goes back only to the group that asked. One\n"
-        "that could belong to either is held until it is\n"
-        "sent as a reply to its request, and an admin /out\n"
-        "there with nothing open is not relayed.\n"
-        "\n"
-        "INFO\n"
+        # Only while a handling group really is shared - dormant since
+        # 2026-12-18, when venmo became piccaso only.
+        + (("MH x LARRY VENMO answers BOTH venmo groups. Each\n"
+            "/out goes back only to the group that asked. One\n"
+            "that could belong to either is held until it is\n"
+            "sent as a reply to its request, and an admin /out\n"
+            "there with nothing open is not relayed.\n"
+            "\n") if any(shared_handling(h) for h in _CASHOUT_HANDLERS) else "")
+        + "INFO\n"
         "\n"
         "/status — bot state, userbot, paused groups, and\n"
         "whether the cashout flow is stopped\n"

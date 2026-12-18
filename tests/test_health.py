@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import forwarder as f
 
 MHLARRY, CHIMEREV = -1003894781195, -1002335630148
-GVENMO, LVENMO = -5100231154, -1004298140797
+GVENMO, LVENMO = -5306739731, -1004298140797   # PICCASO VENMO since 2026-12-18
 GAFFER = -5580596463
 
 dms = []
@@ -94,7 +94,7 @@ async def main():
     reset({GVENMO: 'left'})
     problems = await f.health_check()
     check('but not being in it at all is reported',
-          any('GAFFER VENMO' in p and 'NOT a member' in p for p in problems), str(problems))
+          any('PICCASO VENMO' in p and 'NOT a member' in p for p in problems), str(problems))
 
     reset(broken={CHIMEREV})
     problems = await f.health_check()

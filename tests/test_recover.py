@@ -27,7 +27,7 @@ import forwarder as f
 
 PICCASO, GAFFER = -5350880041, -5580596463
 MHLARRY, CHIMEREV = -1003894781195, -1002335630148
-GVENMO, LVENMO = -5100231154, -1004298140797
+GVENMO, LVENMO = -5306739731, -1004298140797   # PICCASO VENMO since 2026-12-18
 ETHAN, LARRY, CREW, ASKER = f.ETHAN_ID, f.LARRY_ID, 77, 4242
 BOT = f.BOT_ID
 
@@ -318,7 +318,7 @@ async def main():
     check('a venmo request comes back', await f.recover_open_requests(client) == 1)
     await f.observe_cashout(LVENMO, '/out 80', 906, NOW, user_id=CREW,
                             username='Maynuddin23')
-    check('and its /out reaches GAFFER VENMO',
+    check('and its /out reaches PICCASO VENMO',
           any(c == GVENMO for c, _, _ in sent), str(sent))
     check('hearted through the account', user_hearts == [(GVENMO, 401)], str(user_hearts))
 

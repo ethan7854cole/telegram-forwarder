@@ -25,7 +25,7 @@ import forwarder as f
 f.STATUS_BUTTON_CHATS = set()
 
 ROUTES = [(-5350880041, -1003894781195), (-5580596463, -1002335630148),
-          (-5100231154, -1004298140797), (-5306739731, -1004298140797)]
+          (-5306739731, -1004298140797)]   # GAFFER VENMO off since 2026-12-18
 
 REFUSAL = ("🚫 Only bot admin/staff can use /out.\nYour ID: 7578145913\n"
            "Ask an admin to run: /addadmin 7578145913")

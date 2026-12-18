@@ -1,5 +1,10 @@
 """Two venmo groups, one handling group (2026-10-14).
 
+DORMANT since 2026-12-18: venmo is piccaso only, and GAFFER VENMO is off. The
+machinery stays in the code, so this suite wires GAFFER VENMO back in for
+itself - payments and cashouts - to keep it working for the day it returns.
+test_regress2.py pins what actually ships.
+
 MH x LARRY VENMO feeds BOTH GAFFER VENMO and PICCASO VENMO, and both ask for
 cashouts in it. The user's rule: a request is remembered with the group that
 asked, and its /out goes back to THAT group - "not ever to piccaso venmo" when
@@ -18,9 +23,16 @@ from datetime import datetime, timedelta, timezone
 
 os.environ['TELEGRAM_BOT_TOKEN'] = '111222:FAKE'
 os.environ.setdefault('PAUSED_CHATS', '')      # every route live - see run.py
+# GAFFER VENMO asking in MH x LARRY VENMO again, for this suite only.
+os.environ['CASHOUT_ROUTES'] = ('-5350880041:-1003894781195,-5580596463:-1002335630148,'
+                                '-5100231154:-1004298140797,-5306739731:-1004298140797')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import forwarder as f
+
+# ...and fed again, as it was from 2026-10-14 to 2026-12-18.
+f.FORWARD_RULES[-1004298140797] = [-5100231154, -5306739731]
+f.TARGET_CHATS.add(-5100231154)
 
 LVENMO, GVENMO, PVENMO = -1004298140797, -5100231154, -5306739731
 CHIMEREV, GAFFER = -1002335630148, -5580596463
