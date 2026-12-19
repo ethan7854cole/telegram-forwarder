@@ -30,7 +30,11 @@ def main():
     # of these suites green for the wrong reason. test_paused.py switches it
     # back on and owns that behaviour, including checking what ships by
     # default. A suite may still override this itself before importing.
-    env = dict(os.environ, TELEGRAM_BOT_TOKEN='111222:FAKE', PAUSED_CHATS='')
+    env = dict(os.environ, TELEGRAM_BOT_TOKEN='111222:FAKE', PAUSED_CHATS='',
+               # The remembered-client lists are owned by test_clients.py, which
+               # sets its own. Every other suite runs with nobody remembered, so
+               # a fixture name that happens to be a real client changes nothing.
+               CLIENTS_AUTO='', CLIENTS_ASK='')
     total = failed = 0
     broken = []
 

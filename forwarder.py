@@ -4497,10 +4497,20 @@ async def process_incoming(chat_id, text, origin, from_bot=False, sent_at=None,
               "talking to the crew - not forwarding it.", flush=True)
         return
 
+    # A remembered client's payment is Larry's money: in AUTO mode it is
+    # hearted and never forwarded; in ASK mode it goes as normal and Larry is
+    # asked. Notifications only - a human quoting one is never acted on.
+    mode = client_mode(text) if from_bot else None
+    if mode == 'auto' and await auto_heart_payment(chat_id, rule_key,
+                                                   source_msg_id, text):
+        return
+
     print("✅ [KEYWORD MATCH] Forwarding message...", flush=True)
     source_key = (rule_key, source_msg_id) if source_msg_id is not None else None
     for target in FORWARD_RULES[rule_key]:
         await deliver_to_target(target, fixed, text, from_bot, source_key)
+    if mode == 'ask':
+        await ask_about_payment(chat_id, rule_key, source_msg_id, text, sent_at)
 
 
 async def deliver_to_target(target, fixed, text, from_bot, source_key=None):
@@ -4595,7 +4605,17 @@ async def _source_message_text(client, chat_id, message_id):
         return None
 
 
-async def _find_forwarded_copy(client, target, text):
+async def _source_message_date(client, chat_id, message_id):
+    """When the original was posted - the earliest its copy can be."""
+    try:
+        entity = await _resolve_one(client, chat_id)
+        found = await client.get_messages(entity, ids=[message_id]) if entity else None
+        return getattr(found[0], 'date', None) if found and found[0] else None
+    except Exception:
+        return None
+
+
+async def _find_forwarded_copy(client, target, text, not_before=None):
     """Locate the copy we posted in the target, by content.
 
     Reuses the catch-up sweep's signature, which is the only thing common to
@@ -4609,6 +4629,11 @@ async def _find_forwarded_copy(client, target, text):
         if entity is None:
             return None, None
         async for msg in client.iter_messages(entity, limit=RETRACT_SCAN_LIMIT):
+            # Never older than the payment itself: a copy posted before the
+            # original existed is a different payment from the same person.
+            when = getattr(msg, 'date', None)
+            if not_before is not None and when is not None and when < not_before:
+                break
             if msg.raw_text and _catchup_signature(msg.raw_text) == want:
                 # The entity travels with the id. A message id only means
                 # anything alongside the chat it was read from, and handing the
@@ -4632,6 +4657,9 @@ async def retract_from_history(rule_key, message_id):
     text = await _source_message_text(client, rule_key, message_id)
     if not text:
         return None
+    not_before = await _source_message_date(client, rule_key, message_id)
+    if not_before is not None:
+        not_before -= timedelta(minutes=2)
     amount = parse_received_amount(text)
     if amount is None:
         print(f"↩️ [RETRACT] message {message_id} carries no amount - not a payment",
@@ -4640,7 +4668,8 @@ async def retract_from_history(rule_key, message_id):
 
     found = []
     for target in FORWARD_RULES.get(rule_key, []):
-        copy_id, entity = await _find_forwarded_copy(client, target, text)
+        copy_id, entity = await _find_forwarded_copy(client, target, text,
+                                                     not_before)
         if copy_id is None:
             print(f"↩️ [RETRACT] no copy of that payment found in "
                   f"{chat_name(target)} within {RETRACT_SCAN_LIMIT} messages",
@@ -4653,7 +4682,7 @@ async def retract_from_history(rule_key, message_id):
     return found or None
 
 
-async def retract_payment(chat_id, message_id, user_id):
+async def retract_payment(chat_id, message_id, user_id, by_bot=False):
     """Undo a forwarded payment, because its original was reacted to.
 
     A payment is forwarded and booked within seconds, so undoing it means
@@ -4679,6 +4708,13 @@ async def retract_payment(chat_id, message_id, user_id):
     if user_id not in LEDGER_ADMINS:
         print(f"⛔ [RETRACT] {user_id} may not retract in {chat_name(chat_id)}",
               flush=True)
+        return False
+    if not by_bot and was_bot_hearted(rule_key, message_id):
+        # The bot's own ❤ coming back as a reaction update: a remembered
+        # client's payment that was never forwarded, or an "Is this yours?"
+        # that has already been taken back. Nothing to do.
+        print(f"↩️ [RETRACT] {message_id} in {chat_name(chat_id)} was hearted by "
+              "the bot itself - nothing to retract.", flush=True)
         return False
 
     # Popped, not read: a second reaction on the same message must do nothing.
@@ -4757,6 +4793,11 @@ async def retract_payment(chat_id, message_id, user_id):
                 "forwarded message could not be deleted.\n\n"
                 "The totals are correct - the old message is still sitting there "
                 "showing the figures from before. Delete it by hand.")
+    if not by_bot:
+        try:
+            await offer_new_client(chat_id, rule_key, message_id)
+        except Exception as e:
+            print(f"⚠️ [CLIENTS] offer after a retraction failed: {e}", flush=True)
     return True
 
 
@@ -5004,6 +5045,21 @@ async def help_command(message):
         "React to the payment, or reply /undo to it where a\n"
         "reaction will not stick. Its copy is deleted and the\n"
         "amount comes back off Total In.\n"
+        "\n"
+        "YOUR CLIENTS — here in private\n"
+        "\n"
+        "/clients — who is hearted automatically and who you\n"
+        "are asked about\n"
+        "/client auto Ryan T — never forwarded, ❤ placed for you\n"
+        "/client ask Jonathan G — forwarded, you are asked\n"
+        "/client remove Ryan T — forget a name\n"
+        "\n"
+        "/tally — each route, source vs their side, counted from\n"
+        "the crew's last /clear\n"
+        "/tally piccaso — one route\n"
+        "\n"
+        "Crew commands (/add, /clear… not /out) typed in a\n"
+        "source group are reported to you here.\n"
         "\n"
         "PAYMENT PROMPTS — here in private, or silently in a group\n"
         "\n"
@@ -7397,6 +7453,641 @@ def media_concerns_cashout(message):
     return _canonical(getattr(message.chat, 'id', None), _CASHOUT_HANDLERS) is not None
 
 
+# ═══════════════════════ REMEMBERED CLIENTS (auto-❤) ═══════════════════════
+#
+# Some of the people paying into the source groups are Larry's own clients, and
+# their money is his, not the client side's. Until 2026-12-19 every one of those
+# payments was forwarded and booked, and Larry then reacted to the original by
+# hand - which retracted it again and left a "Total In adjusted" note behind.
+#
+# The user's rules (2026-12-19):
+#   * A remembered client in AUTO mode is NOT forwarded at all. The bot puts
+#     Larry's ❤ on the original instead, so it is his money on the record
+#     (/mymoney reads that ❤) and the client side never sees it - no copy, no
+#     booking, and therefore no "adjusted" note either.
+#   * A client in ASK mode is forwarded as normal, and Larry is asked in the
+#     private chat. "Yes" takes it back off their books, exactly as reacting by
+#     hand does today.
+#   * When Larry reacts by hand to a payment from somebody who is not on the
+#     list, the bot offers to remember that name.
+#
+# If the ❤ cannot be placed, the payment is forwarded as normal and Larry is
+# told - money is never left off BOTH books.
+#
+# The list survives a redeploy the same way the group switch does: a marker
+# message in Larry's private chat with the bot, read back by the userbot.
+
+CLIENTS_ENABLED = os.getenv('CLIENTS_ENABLED', '1') not in ('0', 'false', 'False')
+CLIENTS_AUTO_DEFAULT = os.getenv(
+    'CLIENTS_AUTO',
+    'Ryan T|Gabriel W|Colette M|Reatha B|reatha brito|Natalie Colette Baker')
+CLIENTS_ASK_DEFAULT = os.getenv(
+    'CLIENTS_ASK',
+    'Kenneth W|Cindy G|Jonathan G|Viridiana Flores|Thomas Doherty')
+
+CLIENT_LIST_MARK = '👥 REMEMBERED CLIENTS'
+_CLIENT_LINE_RE = {
+    'auto': re.compile(r'^AUTO[ \t]*(.*)$', re.M),
+    'ask': re.compile(r'^ASK[ \t]*(.*)$', re.M),
+    'never': re.compile(r'^NEVER[ \t]*(.*)$', re.M),
+}
+
+# key -> (name as written, mode)   mode: 'auto' | 'ask' | 'never'
+_clients = {}
+
+# The payer, off the notification. "from Ryan T." / "from Thomas Doherty".
+_PAYER_RE = re.compile(
+    r'You\s+received\s+\$?\s*[\d,]+(?:\.\d+)?\s+from\s+(.+?)'
+    r'(?=\s+\d{1,2}:\d{2}\s*[AaPp][Mm]\b|\s*\n|\s*$)', re.I)
+
+
+def client_key(name):
+    """'Ryan T.' and 'ryan  t' are the same person."""
+    return ' '.join(re.sub(r'[.,]', ' ', (name or '').lower()).split())
+
+
+def payer_name(text):
+    m = _PAYER_RE.search(text or '')
+    if not m:
+        return None
+    name = m.group(1).strip().rstrip('.').strip()
+    return name or None
+
+
+def _parse_client_names(raw):
+    return [n.strip() for n in (raw or '').split('|') if n.strip()]
+
+
+def set_client(name, mode):
+    key = client_key(name)
+    if not key:
+        return False
+    if mode is None:
+        return _clients.pop(key, None) is not None
+    _clients[key] = (name.strip().rstrip('.'), mode)
+    return True
+
+
+def load_client_defaults():
+    _clients.clear()
+    for name in _parse_client_names(CLIENTS_AUTO_DEFAULT):
+        set_client(name, 'auto')
+    for name in _parse_client_names(CLIENTS_ASK_DEFAULT):
+        set_client(name, 'ask')
+
+
+load_client_defaults()
+
+
+def client_mode(text):
+    """'auto', 'ask', or None for a payer nobody has said anything about."""
+    if not CLIENTS_ENABLED:
+        return None
+    entry = _clients.get(client_key(payer_name(text)))
+    if entry is None or entry[1] == 'never':
+        return None
+    return entry[1]
+
+
+def _names_in(mode):
+    return sorted((n for n, m in _clients.values() if m == mode), key=str.lower)
+
+
+def client_list_text(note=''):
+    auto, ask, never = _names_in('auto'), _names_in('ask'), _names_in('never')
+    lines = [CLIENT_LIST_MARK, '']
+    if note:
+        lines += [note, '']
+    lines.append('❤ AUTO — not forwarded, ❤ placed for you')
+    lines += [f'  • {n}' for n in auto] or ['  none']
+    lines += ['', '❓ ASK — forwarded, and you are asked each time']
+    lines += [f'  • {n}' for n in ask] or ['  none']
+    if never:
+        lines += ['', '🚫 NEVER ASK AGAIN']
+        lines += [f'  • {n}' for n in never]
+    lines += ['',
+              'Change it: /client auto NAME · /client ask NAME · '
+              '/client remove NAME',
+              f"AUTO {'|'.join(auto)}",
+              f"ASK {'|'.join(ask)}",
+              f"NEVER {'|'.join(never)}"]
+    return '\n'.join(lines)
+
+
+async def publish_client_list(note=''):
+    """Post the list as the new record. The newest marker wins at boot."""
+    try:
+        await send_group(ADMIN_ID, client_list_text(note))
+        return True
+    except Exception as e:
+        print(f"❌ [CLIENTS] list not published: {e}", flush=True)
+        return False
+
+
+async def recover_clients(client):
+    """Read the newest client-list marker back from the private chat.
+
+    No marker leaves the defaults in place. An unreadable chat leaves them too,
+    and says so - the defaults are a safe list, the same one the user chose."""
+    try:
+        entity = await client.get_entity(BOT_ID)
+        for message in await _marker_candidates(client, entity, (CLIENT_LIST_MARK,)):
+            sender = await message.get_sender()
+            if BOT_ID is None or getattr(sender, 'id', None) != BOT_ID:
+                continue
+            text = message.raw_text or ''
+            if CLIENT_LIST_MARK not in text or not _CLIENT_LINE_RE['auto'].search(text):
+                continue
+            _clients.clear()
+            for mode, pattern in _CLIENT_LINE_RE.items():
+                found = pattern.search(text)
+                for name in _parse_client_names(found.group(1) if found else ''):
+                    set_client(name, mode)
+            print(f"👥 [CLIENTS] recovered {len(_clients)} name(s) from the private "
+                  f"chat (marker from {message.date:%m-%d %H:%M})", flush=True)
+            return
+        print(f"👥 [CLIENTS] no list marker - using the defaults "
+              f"({len(_clients)} names)", flush=True)
+    except Exception as e:
+        print(f"⚠️ [CLIENTS] could not read the list back: {e} - using the "
+              "defaults", flush=True)
+
+
+# (rule key, source message id) for every ❤ the bot itself put on a payment.
+# The reaction comes straight back to the bot as an update from Larry, and
+# without this it would be read as Larry asking for a retraction - of a payment
+# that was never forwarded, so the history fallback could find an OLDER copy
+# with the same name and amount and take that off instead.
+_bot_hearted = OrderedDict()
+BOT_HEARTED_MEMORY = 2000
+
+
+def note_bot_hearted(rule_key, message_id):
+    _bot_hearted[(rule_key, message_id)] = True
+    while len(_bot_hearted) > BOT_HEARTED_MEMORY:
+        _bot_hearted.popitem(last=False)
+
+
+def was_bot_hearted(rule_key, message_id):
+    return (rule_key, message_id) in _bot_hearted
+
+
+async def heart_as_larry(chat_id, message_id):
+    """Larry's ❤ on a source payment, from the user account. True on success."""
+    client = _active_client
+    if client is None:
+        return False
+    try:
+        entity = await _resolve_one(client, chat_id)
+        if entity is None:
+            return False
+        await client(SendReactionRequest(
+            peer=entity, msg_id=message_id,
+            reaction=[ReactionEmoji(emoticon=CASHOUT_HEART)]))
+        return True
+    except Exception as e:
+        print(f"❌ [CLIENTS] ❤ on {message_id} in {chat_name(chat_id)} failed: {e}",
+              flush=True)
+        return False
+
+
+async def auto_heart_payment(chat_id, rule_key, message_id, text):
+    """A remembered client paid: ❤ it instead of forwarding it.
+
+    Returns True when the ❤ is on and the payment must NOT be forwarded."""
+    if message_id is None:
+        return False
+    note_bot_hearted(rule_key, message_id)
+    if await heart_as_larry(chat_id, message_id):
+        amount = parse_received_amount(text) or 0.0
+        print(f"❤️ [CLIENTS] {amount:,.2f} from {payer_name(text)} in "
+              f"{chat_name(rule_key)} is Larry's - hearted, not forwarded",
+              flush=True)
+        return True
+    _bot_hearted.pop((rule_key, message_id), None)
+    await notify_admin(
+        f"⚠️ {payer_name(text)} is on your auto-❤ list, but the ❤ could not be "
+        f"placed on their {parse_received_amount(text) or 0:,.2f}$ in "
+        f"{chat_name(rule_key)}.\n\n"
+        "It was forwarded as normal so it is not lost. React to it yourself to "
+        "take it off their books.")
+    return False
+
+
+# token -> what a button press refers to. In memory: a press after a redeploy
+# is answered with "expired", and the /client command still works.
+_client_prompts = OrderedDict()
+CLIENT_PROMPTS_MEMORY = 300
+
+
+def _prompt_token(item):
+    token = os.urandom(4).hex()
+    _client_prompts[token] = item
+    while len(_client_prompts) > CLIENT_PROMPTS_MEMORY:
+        _client_prompts.popitem(last=False)
+    return token
+
+
+def _buttons(rows):
+    from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+    markup = InlineKeyboardMarkup()
+    for row in rows:
+        markup.row(*[InlineKeyboardButton(label, callback_data=data)
+                     for label, data in row])
+    return markup
+
+
+def _stamp(when=None):
+    when = when or datetime.now(timezone.utc)
+    return when.astimezone(LOCAL_TZ).strftime('%I:%M %p - %d %b')
+
+
+async def ask_about_payment(chat_id, rule_key, message_id, text, sent_at=None):
+    """An ASK-mode client paid. It has been forwarded; ask whether it is Larry's."""
+    if message_id is None:
+        return
+    name = payer_name(text)
+    amount = parse_received_amount(text) or 0.0
+    token = _prompt_token({'kind': 'pay', 'chat': chat_id, 'rule': rule_key,
+                           'msg': message_id, 'name': name, 'amount': amount})
+    try:
+        await send_group(
+            ADMIN_ID,
+            f"❓ IS THIS PAYMENT YOURS?\n\n"
+            f"{amount:,.2f}$ from {name}\n"
+            f"{chat_name(rule_key)} · {_stamp(sent_at)}\n\n"
+            "It has been forwarded as normal. Yes takes it back off their books "
+            "and puts your ❤ on it, the same as reacting yourself.",
+            reply_markup=_buttons([[('❤ Yes, mine', f'cp:y:{token}'),
+                                    ('No, theirs', f'cp:n:{token}')]]))
+    except Exception as e:
+        print(f"❌ [CLIENTS] could not ask about {name}: {e}", flush=True)
+
+
+async def offer_new_client(chat_id, rule_key, message_id):
+    """Larry reacted by hand to a payment. Offer to remember the payer."""
+    if not CLIENTS_ENABLED or _active_client is None:
+        return
+    text = await _source_message_text(_active_client, rule_key, message_id)
+    name = payer_name(text)
+    if not name or client_key(name) in _clients:
+        return
+    token = _prompt_token({'kind': 'learn', 'name': name})
+    try:
+        await send_group(
+            ADMIN_ID,
+            f"👥 REMEMBER {name}?\n\n"
+            f"You just took their {parse_received_amount(text) or 0:,.2f}$ in "
+            f"{chat_name(rule_key)}.\n\n"
+            "Always ❤ = their payments are never forwarded, the ❤ is placed for "
+            "you.\nAsk me = forwarded, and you are asked each time.",
+            reply_markup=_buttons([[('❤ Always', f'cl:a:{token}'),
+                                    ('❓ Ask me', f'cl:k:{token}')],
+                                   [('No, never ask', f'cl:n:{token}')]]))
+    except Exception as e:
+        print(f"❌ [CLIENTS] could not offer {name}: {e}", flush=True)
+
+
+@bot.callback_query_handler(
+    func=lambda c: (getattr(c, 'data', '') or '').startswith(('cp:', 'cl:')))
+async def on_client_button(call):
+    user_id = getattr(call.from_user, 'id', None)
+    if user_id not in LEDGER_ADMINS:
+        await bot.answer_callback_query(call.id)
+        return
+    kind, _, rest = call.data.partition(':')
+    choice, _, token = rest.partition(':')
+    item = _client_prompts.pop(token, None)
+    message = getattr(call, 'message', None)
+
+    async def finish(text):
+        await bot.answer_callback_query(call.id)
+        if message is not None:
+            try:
+                await bot.edit_message_text(text, message.chat.id, message.message_id)
+            except Exception as e:
+                print(f"⚠️ [CLIENTS] could not update the prompt: {e}", flush=True)
+
+    if item is None:
+        await finish("⌛ That button has expired (the bot restarted since). "
+                     "Use /client or react to the payment yourself.")
+        return
+
+    if item['kind'] == 'pay':
+        if choice != 'y':
+            await finish(f"👍 Left on their books: {item['amount']:,.2f}$ from "
+                         f"{item['name']}.")
+            return
+        # Retract FIRST, then ❤: the ❤ comes back as a reaction update, and by
+        # then it must find nothing left to do.
+        note_bot_hearted(item['rule'], item['msg'])
+        done = await retract_payment(item['chat'], item['msg'], LARRY_ID, by_bot=True)
+        hearted = await heart_as_larry(item['chat'], item['msg'])
+        if done:
+            await finish(f"❤ Yours: {item['amount']:,.2f}$ from {item['name']} was "
+                         "taken back off their books."
+                         + ('' if hearted else "\n\n⚠️ The ❤ itself could not be "
+                            "placed - react to it yourself so /mymoney counts it."))
+        else:
+            await finish(f"⚠️ Could not take {item['amount']:,.2f}$ from "
+                         f"{item['name']} off their books - the copy was not "
+                         "found. React to the original yourself.")
+        return
+
+    if item['kind'] == 'learn':
+        mode = {'a': 'auto', 'k': 'ask', 'n': 'never'}.get(choice)
+        set_client(item['name'], mode)
+        await publish_client_list(f"Updated: {item['name']} → {mode.upper()}")
+        await finish({'auto': f"❤ {item['name']} will be hearted automatically "
+                              "from now on, and never forwarded.",
+                      'ask': f"❓ You will be asked about {item['name']} each time.",
+                      'never': f"🚫 Not asking about {item['name']} again."}[mode])
+
+
+@bot.message_handler(commands=['clients', 'client'])
+async def client_command(message):
+    """/clients - the list. /client auto|ask|remove NAME - change it.
+
+    Private chat, Ethan and Larry only: who Larry's own clients are is nobody
+    else's business, and naming them in a group would break the one rule the
+    two sides must never see broken."""
+    user_id = getattr(message.from_user, 'id', None)
+    if user_id not in LEDGER_ADMINS or message.chat.id != user_id:
+        return
+    parts = (message.text or '').split(None, 2)
+    if len(parts) < 3:
+        await send_group(user_id, client_list_text())
+        return
+    action, name = parts[1].lower(), parts[2].strip()
+    mode = {'auto': 'auto', 'add': 'auto', 'ask': 'ask', 'never': 'never',
+            'remove': None, 'del': None, 'delete': None}.get(action, 'bad')
+    if mode == 'bad':
+        await send_group(user_id, "Use /client auto NAME, /client ask NAME or "
+                                  "/client remove NAME - the name as the payment "
+                                  "shows it, e.g. /client auto Ryan T")
+        return
+    changed = set_client(name, mode)
+    if mode is None and not changed:
+        await send_group(user_id, f"{name} is not on the list.")
+        return
+    await publish_client_list(
+        f"Updated: {name} → {mode.upper() if mode else 'REMOVED'}")
+
+
+# ═══════════════════════ CREW COMMAND ALERTS ═══════════════════════
+#
+# The user's rule (2026-12-19): when anybody on the crew types a command in a
+# SOURCE group - /add, /clear, /set, anything except /out - Larry is told
+# privately, with the group, who, and the exact text. /out is left out because
+# cashouts happen all day and are already relayed.
+#
+# Deliberately NOT gated by the group switch: a group out of service still
+# gets its crew commands reported, because a /clear there resets the books
+# that will matter the moment it is turned back on. Nothing is posted anywhere
+# but Larry's private chat.
+
+CMD_ALERTS_ENABLED = os.getenv('CMD_ALERTS', '1') not in ('0', 'false', 'False')
+CMD_ALERT_SKIP = {c.strip().lower() for c in
+                  os.getenv('CMD_ALERT_SKIP', 'out').split(',') if c.strip()}
+_CREW_CMD_RE = re.compile(r'^\s*/([A-Za-z_]+)')
+_cmd_alerted = OrderedDict()
+
+
+async def alert_crew_command(chat_id, message_id, text, sender):
+    if not CMD_ALERTS_ENABLED:
+        return False
+    rule_key = resolve_rule_key(chat_id)
+    if rule_key is None:
+        return False                    # source groups only
+    m = _CREW_CMD_RE.match(text or '')
+    if not m or m.group(1).lower() in CMD_ALERT_SKIP:
+        return False
+    if getattr(sender, 'bot', False):
+        return False
+    if getattr(sender, 'id', None) in LEDGER_ADMINS:
+        return False                    # Ethan or Larry themselves
+    key = (rule_key, message_id)
+    if key in _cmd_alerted:
+        return False
+    _cmd_alerted[key] = True
+    while len(_cmd_alerted) > 500:
+        _cmd_alerted.popitem(last=False)
+
+    username = getattr(sender, 'username', None)
+    full = ' '.join(p for p in (getattr(sender, 'first_name', None),
+                                getattr(sender, 'last_name', None)) if p)
+    who = (f"@{username}" if username else full) or 'an anonymous admin'
+    if username and full:
+        who = f"{full} (@{username})"
+    await notify_admin(
+        f"⌨️ CREW COMMAND\n\n"
+        f"{chat_name(rule_key)}\n"
+        f"{who}: {(text or '').strip()[:800]}\n"
+        f"{_stamp()}")
+    return True
+
+
+# ═══════════════════════ /tally — source vs our side ═══════════════════════
+#
+# Reads both ends of a route from the crew's last /clear in the source group -
+# the point where both sets of books start again - and says exactly how far
+# apart they are and why. Reading only: it posts nothing into any group, and
+# its answer goes to the private chat of whoever asked.
+#
+#   source change − our-side change  should equal  your ❤ payments.
+#
+# What does not fit is listed: payments that came in, are not yours, and never
+# reached our side; copies on our side with nothing behind them in the source;
+# and every hand entry on our side, so a gap can be traced to a line.
+
+TALLY_SCAN_LIMIT = int(os.getenv('TALLY_SCAN_LIMIT', '10000'))
+_CLEAR_RE = re.compile(r'^\s*/clear\b', re.I)
+_DEPOSIT_RE = re.compile(r'Deposit\s*=\s*\+?\s*([\d,]+(?:\.\d+)?)\s*\$', re.I)
+
+
+def _in_before(text):
+    """Our side's Total In just BEFORE the movement this message records."""
+    total_in = parse_totals(text)[0]
+    if total_in is None:
+        return None
+    received = parse_received_amount(text)
+    if received is not None:
+        return total_in - received
+    dep = _DEPOSIT_RE.search(text)
+    if dep:
+        return total_in - _to_float(dep.group(1))
+    adj = _REPORT_ADJ_RE.search(text)
+    if adj and adj.group(1).lower() == 'in':
+        return total_in - _to_float(adj.group(2))
+    return total_in
+
+
+async def build_tally(client, rule_key):
+    """The comparison as text, or an explanation of why it could not be done."""
+    target = FORWARD_RULES[rule_key][0]
+    source = await _resolve_one(client, rule_key)
+    dest = await _resolve_one(client, target)
+    if source is None or dest is None:
+        return f"⚠️ Could not open {chat_name(rule_key)} or {chat_name(target)}."
+
+    clear_msg, after = None, []
+    async for msg in client.iter_messages(source, limit=TALLY_SCAN_LIMIT):
+        if _CLEAR_RE.match(msg.raw_text or ''):
+            sender = await msg.get_sender()
+            if not getattr(sender, 'bot', False):
+                clear_msg = msg
+                break
+        after.append(msg)
+    if clear_msg is None:
+        return (f"⚠️ No /clear found in the last {TALLY_SCAN_LIMIT} messages of "
+                f"{chat_name(rule_key)} - nothing to count from.")
+    since = clear_msg.date
+    after.reverse()
+
+    payments, mine, crew_cmds = [], [], []
+    src_start = src_end = None
+    for msg in after:
+        text = msg.raw_text or ''
+        sender = await msg.get_sender()
+        if not getattr(sender, 'bot', False):
+            m = _CREW_CMD_RE.match(text)
+            if m and m.group(1).lower() not in CMD_ALERT_SKIP:
+                crew_cmds.append((msg.date, text.strip()[:80]))
+            continue
+        total_in = parse_totals(text)[0]
+        amount = parse_received_amount(text)
+        if amount is None:
+            if total_in is not None:
+                src_end = total_in
+            continue
+        if total_in is not None:
+            if src_start is None:
+                src_start = total_in - amount
+            src_end = total_in
+        row = (msg.date, amount, payer_name(text) or '?', _catchup_signature(text))
+        (mine if _larry_reacted(msg) else payments).append(row)
+
+    copies, hand, totals_seen, adjustments = Counter(), [], [], []
+    copy_rows = {}
+    async for msg in client.iter_messages(dest, limit=TALLY_SCAN_LIMIT):
+        if msg.date < since:
+            break
+        text = msg.raw_text or ''
+        sender_id = getattr(msg, 'sender_id', None)
+        if BOT_ID is not None and sender_id != BOT_ID:
+            if re.match(r'^\s*/(add|set)\b', text, re.I):
+                hand.append((msg.date, 'typed', text.strip()[:60]))
+            continue
+        if parse_totals(text)[0] is not None:
+            totals_seen.append(text)
+        if parse_received_amount(text) is not None:
+            sig = _catchup_signature(text)
+            copies[sig] += 1
+            copy_rows.setdefault(sig, (msg.date, parse_received_amount(text),
+                                       payer_name(text) or '?'))
+            continue
+        dep = _DEPOSIT_RE.search(text)
+        if dep:
+            hand.append((msg.date, '+', f"{_to_float(dep.group(1)):,.2f}"))
+            continue
+        adj = _REPORT_ADJ_RE.search(text)
+        if adj and adj.group(1).lower() == 'in':
+            adjustments.append(abs(_to_float(adj.group(2))))
+
+    # Oldest first. Where the books start: the first movement after the /clear,
+    # or later if our side only reset after it - a DROP in Total In that no
+    # message accounts for is a reset (a deleted copy shows as a rise, never a
+    # drop, because its retraction note stays).
+    tgt_start = tgt_end = None
+    for text in reversed(totals_seen):
+        before, after_in = _in_before(text), parse_totals(text)[0]
+        if tgt_start is None or (tgt_end is not None and before < tgt_end - 0.01):
+            tgt_start = before
+        tgt_end = after_in
+
+    missing = []
+    for row in payments:
+        if copies[row[3]] > 0:
+            copies[row[3]] -= 1
+        else:
+            missing.append(row)
+    leftover = []
+    mine_sigs = Counter(r[3] for r in mine)
+    for sig, count in copies.items():
+        for _ in range(count):
+            date, amount, name = copy_rows[sig]
+            why = 'yours, still on their books' if mine_sigs[sig] else 'not in the source'
+            leftover.append((date, amount, name, why))
+
+    src_change = (src_end or 0) - (src_start or 0)
+    tgt_change = (tgt_end or 0) - (tgt_start or 0)
+    mine_sum = sum(r[1] for r in mine)
+    gap = src_change - tgt_change - mine_sum
+
+    def day(d):
+        return d.astimezone(LOCAL_TZ).strftime('%d %b %I:%M %p')
+
+    lines = [f"📒 TALLY — {chat_name(rule_key)} → {chat_name(target)}",
+             f"From the /clear at {day(since)}", "",
+             f"Source Total In change: {src_change:,.2f}$",
+             f"  payments {len(payments) + len(mine)}, of which yours ❤ "
+             f"{len(mine)} = {mine_sum:,.2f}$",
+             f"Their side Total In change: {tgt_change:,.2f}$",
+             f"  (now {tgt_end or 0:,.2f}$)", ""]
+    if abs(gap) < 0.005:
+        lines.append("✅ MATCHES — the difference is exactly your ❤ payments.")
+    else:
+        lines.append(f"❗ Their side is {abs(gap):,.2f}$ "
+                     f"{'LOW' if gap > 0 else 'HIGH'} after your ❤ payments.")
+    lines += ["", f"MISSING on their side (came in, not yours, never booked): "
+                  f"{len(missing)} = {sum(r[1] for r in missing):,.2f}$"]
+    lines += [f"  {day(d)}  {a:,.2f}$  {n}" for d, a, n, _ in missing] or ['  none']
+    lines += ["", f"EXTRA on their side: {len(leftover)} = "
+                  f"{sum(r[1] for r in leftover):,.2f}$"]
+    lines += [f"  {day(d)}  {a:,.2f}$  {n} ({why})"
+              for d, a, n, why in sorted(leftover)] or ['  none']
+    lines += ["", "TYPED on their side (/add, /set) and the deposits they made:"]
+    lines += [f"  {day(d)}  {k} {v}" for d, k, v in sorted(hand)] or ['  none']
+    lines += [f"Total In adjusted down {len(adjustments)} time(s) = "
+              f"{sum(adjustments):,.2f}$ (your ❤ retractions and any /add -N)"]
+    if crew_cmds:
+        lines += ["", "Crew commands in the source since the /clear:"]
+        lines += [f"  {day(d)}  {t}" for d, t in crew_cmds]
+    return '\n'.join(lines)
+
+
+@bot.message_handler(commands=['tally'])
+async def tally_command(message):
+    """/tally - every route. /tally piccaso - one. Private, Ethan and Larry."""
+    user_id = getattr(message.from_user, 'id', None)
+    if user_id not in LEDGER_ADMINS or message.chat.id != user_id:
+        return
+    if _active_client is None:
+        await send_group(user_id, "⚠️ The user account is not connected, so the "
+                                  "groups cannot be read right now.")
+        return
+    parts = (message.text or '').split()
+    if len(parts) > 1:
+        members = resolve_group(parts[1]) or []
+        rules = sorted({resolve_rule_key(c) for c in members} - {None})
+        if not rules:
+            await send_group(user_id, f"I do not know a route called '{parts[1]}'. "
+                                      "Try /tally piccaso, /tally gaffer or /tally.")
+            return
+    else:
+        rules = list(FORWARD_RULES)
+    await send_group(user_id, "📒 Reading the groups back from the last /clear - "
+                              "this can take a minute...")
+    for rule_key in rules:
+        try:
+            text = await build_tally(_active_client, rule_key)
+        except Exception as e:
+            text = f"⚠️ Tally for {chat_name(rule_key)} failed: {e}"
+        for part in split_message(text):
+            await send_group(user_id, part)
+
+
+
 @bot.message_handler(content_types=CAPTIONED_TYPES, func=media_concerns_cashout)
 async def cashout_caption(message):
     """Media the cashout flow cares about - see media_concerns_cashout().
@@ -7736,6 +8427,12 @@ async def catch_up(client):
             if mark:
                 retracted += 1
                 unconfirmed += (mark == 'unconfirmed')
+                continue
+            # Missed while the bot was down, and a remembered client's: ❤ it
+            # now rather than forward it. If the ❤ fails it is swept as normal.
+            if (retract_here and client_mode(msg.raw_text) == 'auto'
+                    and await auto_heart_payment(source_id, rule_key, msg.id,
+                                                 msg.raw_text)):
                 continue
             pending.append(msg)
 
@@ -8508,6 +9205,10 @@ async def run_userbot():
                     # Our own forwards now land in watched chats - the handling
                     # groups are also payment sources. Acting on them would loop.
                     return
+                try:
+                    await alert_crew_command(event.chat_id, event.id, text, sender)
+                except Exception as e:
+                    print(f"⚠️ [CMD ALERT] {e}", flush=True)
 
                 # Cashout first, and it accepts humans as well as bots: a request
                 # or the /out answering one is as likely to be typed by a person.
@@ -8595,6 +9296,7 @@ async def run_userbot():
             # left out of service must not be swept, and one that came back
             # must not have the window it missed replayed into it.
             await recover_group_switch(client)
+            await recover_clients(client)
             # Once per process, now that which groups are out of service is
             # known. Never allowed to hold up the listener.
             try:
@@ -8684,7 +9386,8 @@ async def run_bot():
             # for by name, or a crew reaction never reaches on_request_reaction.
             await bot.polling(none_stop=True,
                               allowed_updates=['message', 'edited_message',
-                                               'message_reaction'])
+                                               'message_reaction',
+                                               'callback_query'])
         except Exception as e:
             print(f"Polling Error: {e}", flush=True)
             await asyncio.sleep(5)

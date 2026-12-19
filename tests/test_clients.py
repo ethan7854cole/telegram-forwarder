@@ -1,0 +1,328 @@
+"""Remembered clients, crew command alerts and /tally.
+
+A remembered client's payment is Larry's money. In AUTO mode it is hearted on
+the original and never forwarded - no copy, no booking, no "adjusted" note. In
+ASK mode it goes as normal and Larry is asked. The bot's own ❤ must never be
+read back as Larry asking for a retraction.
+
+Crew commands typed in a source group reach Larry privately, /out excepted.
+/tally compares a route's two ends from the crew's last /clear.
+"""
+import asyncio
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+os.environ['TELEGRAM_BOT_TOKEN'] = '111222:FAKE'
+os.environ.setdefault('PAUSED_CHATS', '')
+os.environ['CLIENTS_AUTO'] = 'Ryan T|reatha brito'
+os.environ['CLIENTS_ASK'] = 'Jonathan G'
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import forwarder as f
+
+MHLARRY, PICCASO = -1003894781195, -5350880041
+LVENMO, PVENMO = -1004298140797, -5306739731
+LARRY, ETHAN = f.LARRY_ID, f.ETHAN_ID
+BOT = 111222
+
+sent, dms, deleted, failures, reactions = [], [], [], [], []
+_next = [9000]
+NOW = datetime(2026, 12, 19, 16, 0, tzinfo=timezone.utc)
+
+
+def check(label, cond, detail=''):
+    print(('  ok   ' if cond else '  FAIL ') + label
+          + (f'  <- {detail}' if detail and not cond else ''))
+    if not cond:
+        failures.append(label)
+
+
+class FakeMsg:
+    def __init__(self, mid):
+        self.message_id = mid
+
+
+class FakeBot:
+    async def send_message(self, chat_id, text, **kwargs):
+        _next[0] += 1
+        (dms if chat_id > 0 else sent).append((chat_id, text, _next[0], kwargs))
+        return FakeMsg(_next[0])
+
+    async def delete_message(self, chat_id, message_id):
+        deleted.append((chat_id, message_id))
+        return True
+
+    async def set_message_reaction(self, *a, **k):
+        return True
+
+    async def get_chat_administrators(self, chat_id):
+        return []
+
+
+class Entity:
+    def __init__(self, cid):
+        self.id, self.title, self.username = cid, str(cid), None
+
+
+class Who:
+    def __init__(self, uid, bot=False, username=None, first=None):
+        self.id, self.bot, self.username = uid, bot, username
+        self.first_name, self.last_name = first, None
+
+
+class Msg:
+    def __init__(self, mid, text, date, sender, reacted=False):
+        self.id, self.raw_text, self.date = mid, text, date
+        self._sender = sender
+        self.sender_id = sender.id
+        self.reactions = None
+        if reacted:
+            from types import SimpleNamespace as NS
+            self.reactions = NS(results=[NS(chosen_order=0)])
+
+    async def get_sender(self):
+        return self._sender
+
+
+class Client:
+    def __init__(self, history=None, fail_react=False):
+        self.history = history or {}
+        self.fail_react = fail_react
+
+    async def get_entity(self, cid):
+        return Entity(cid)
+
+    async def get_messages(self, entity, ids=None):
+        for m in self.history.get(entity.id, []):
+            if m.id == ids[0]:
+                return [m]
+        return [None]
+
+    def iter_messages(self, entity, limit=None, search=None):
+        async def gen():
+            for m in self.history.get(entity.id, [])[:limit]:
+                yield m
+        return gen()
+
+    async def __call__(self, request):
+        if self.fail_react:
+            raise RuntimeError('reactions restricted')
+        reactions.append((request.peer.id, request.msg_id))
+        return True
+
+
+f.bot = FakeBot()
+f.USERBOT_SEND = False
+
+
+def pay(name, amount, total=None, stamp='10:25 PM - 19 Dec 2026'):
+    text = f"🟢 Hi $Madeline-Wallace-7,\n\nYou received ${amount} from {name}\n\n{stamp}"
+    if total is not None:
+        text += f"\n➕ Total In : {total}$\n➖ Total Out: 0$"
+    return text
+
+
+def reset(client=None):
+    sent.clear(); dms.clear(); deleted.clear(); reactions.clear()
+    f._ledger.clear(); f._delivered.clear(); f._seen_messages.clear()
+    f._bot_hearted.clear(); f._client_prompts.clear(); f._cmd_alerted.clear()
+    f.load_client_defaults()
+    f._active_client = client
+    f.ledger_commit(PICCASO, (100.0, 0.0))
+    f.ledger_commit(PVENMO, (100.0, 0.0))
+
+
+async def main():
+    # -- names off the notification -----------------------------------------
+    check('chime name', f.payer_name(pay('Ryan T.', '25.0')) == 'Ryan T',
+          f.payer_name(pay('Ryan T.', '25.0')))
+    check('venmo name on the same line',
+          f.payer_name('You received $20.0 from Thomas Doherty 11:28 PM - 18 Dec 2026')
+          == 'Thomas Doherty')
+    check('case and dots do not matter', f.client_key('RYAN  t.') == 'ryan t')
+    check('defaults come from the environment',
+          f.client_mode(pay('Ryan T.', '5')) == 'auto'
+          and f.client_mode(pay('Jonathan G.', '5')) == 'ask'
+          and f.client_mode(pay('Amanda M.', '5')) is None)
+
+    # -- AUTO: hearted, never forwarded -------------------------------------
+    reset(Client())
+    await f.process_incoming(MHLARRY, pay('Ryan T.', '25.0'), 'test', from_bot=True,
+                             sent_at=NOW, source_msg_id=701)
+    check('an auto client is not forwarded', not sent, str(sent))
+    check('nothing is booked', f.ledger_snapshot(PICCASO)[0] == 100.0,
+          str(f.ledger_snapshot(PICCASO)))
+    check('Larry\'s ❤ goes on the original', reactions == [(MHLARRY, 701)],
+          str(reactions))
+    check('no "adjusted" note anywhere',
+          not any('adjusted' in t for _, t, _, _ in sent + dms))
+
+    # The ❤ comes straight back as Larry's reaction - it must do nothing.
+    did = await f.retract_payment(MHLARRY, 701, LARRY)
+    check('the bot\'s own ❤ is not a retraction', did is False)
+    check('and still nothing posted', not sent, str(sent))
+
+    # -- AUTO, but the ❤ will not stick: forwarded so it is not lost ----------
+    reset(Client(fail_react=True))
+    await f.process_incoming(MHLARRY, pay('Ryan T.', '25.0'), 'test', from_bot=True,
+                             sent_at=NOW, source_msg_id=702)
+    check('a failed ❤ falls back to forwarding',
+          any(c == PICCASO for c, _, _, _ in sent), str(sent))
+    check('and Larry is told', any('could not be placed' in t for _, t, _, _ in dms),
+          str(dms))
+    check('the failed one is not remembered as hearted',
+          not f.was_bot_hearted(MHLARRY, 702))
+
+    # -- ASK: forwarded and asked --------------------------------------------
+    reset(Client())
+    await f.process_incoming(MHLARRY, pay('Jonathan G.', '15.0'), 'test',
+                             from_bot=True, sent_at=NOW, source_msg_id=703)
+    check('an ask client is forwarded', any(c == PICCASO for c, _, _, _ in sent))
+    asks = [d for d in dms if 'IS THIS PAYMENT YOURS' in d[1]]
+    check('Larry is asked, with buttons', len(asks) == 1 and 'reply_markup' in asks[0][3],
+          str(dms))
+    check('the question names nobody but the payer and the group',
+          'Jonathan G' in asks[0][1] if asks else False)
+
+    # Yes: taken back off their books, ❤ placed, and the echo ignored.
+    token = next(iter(f._client_prompts))
+    from types import SimpleNamespace as NS
+    answered = []
+
+    async def answer(*a, **k):
+        answered.append(a)
+
+    async def edit(text, chat_id, message_id):
+        answered.append(text)
+    f.bot.answer_callback_query = answer
+    f.bot.edit_message_text = edit
+    sent.clear()
+    await f.on_client_button(NS(id='q1', data=f'cp:y:{token}', from_user=Who(LARRY),
+                                message=NS(chat=NS(id=LARRY), message_id=5)))
+    check('Yes retracts it', f.ledger_snapshot(PICCASO)[0] == 100.0,
+          str(f.ledger_snapshot(PICCASO)))
+    check('and hearts the original', (MHLARRY, 703) in reactions, str(reactions))
+    check('the copy is deleted', any(c == PICCASO for c, _ in deleted), str(deleted))
+    echo = await f.retract_payment(MHLARRY, 703, LARRY)
+    check('the ❤ echo does nothing more', echo is False)
+    check('the prompt is updated', any('Yours' in str(a) for a in answered), str(answered))
+
+    # A stranger pressing a button does nothing.
+    reset(Client())
+    await f.process_incoming(MHLARRY, pay('Jonathan G.', '15.0'), 'test',
+                             from_bot=True, sent_at=NOW, source_msg_id=704)
+    token = next(iter(f._client_prompts))
+    await f.on_client_button(NS(id='q2', data=f'cp:y:{token}', from_user=Who(555),
+                                message=None))
+    check('a stranger cannot answer', f.ledger_snapshot(PICCASO)[0] == 115.0,
+          str(f.ledger_snapshot(PICCASO)))
+
+    # -- learning a new name after a hand reaction ---------------------------
+    src = Msg(705, pay('Kenneth W.', '10.0'), NOW, Who(BOT, bot=True))
+    reset(Client({MHLARRY: [src]}))
+    await f.process_incoming(MHLARRY, src.raw_text, 'test', from_bot=True,
+                             sent_at=NOW, source_msg_id=705)
+    dms.clear()
+    await f.retract_payment(MHLARRY, 705, LARRY)
+    offers = [d for d in dms if 'REMEMBER Kenneth W' in d[1]]
+    check('a hand ❤ on a new name offers to remember it', len(offers) == 1, str(dms))
+    token = next(iter(f._client_prompts))
+    dms.clear()
+    await f.on_client_button(NS(id='q3', data=f'cl:a:{token}', from_user=Who(LARRY),
+                                message=None))
+    check('Always puts them on the auto list',
+          f.client_mode(pay('Kenneth W.', '1')) == 'auto')
+    check('and the list is republished as the record',
+          any(f.CLIENT_LIST_MARK in t and 'AUTO ' in t for _, t, _, _ in dms), str(dms))
+
+    # A known name is not offered again.
+    src2 = Msg(706, pay('Amanda M.', '9.0'), NOW, Who(BOT, bot=True))
+    reset(Client({MHLARRY: [src2]}))
+    f.set_client('Amanda M', 'never')
+    await f.process_incoming(MHLARRY, src2.raw_text, 'test', from_bot=True,
+                             sent_at=NOW, source_msg_id=706)
+    dms.clear()
+    await f.retract_payment(MHLARRY, 706, LARRY)
+    check('a "never" name is not offered', not any('REMEMBER' in t for _, t, _, _ in dms))
+
+    # -- the list survives a redeploy -----------------------------------------
+    reset()
+    f.set_client('Gabriel W', 'auto')
+    marker = Msg(1, f.client_list_text(), NOW, Who(BOT, bot=True))
+    f._clients.clear()
+    await f.recover_clients(Client({BOT: [marker]}))
+    check('recovered from the private chat',
+          f.client_mode(pay('Gabriel W.', '1')) == 'auto'
+          and f.client_mode(pay('Jonathan G.', '1')) == 'ask', str(f._clients))
+
+    # -- the history fallback never takes an OLDER copy -----------------------
+    old_copy = Msg(50, pay('Cindy G.', '10.0', 110), NOW - timedelta(hours=5),
+                   Who(BOT, bot=True))
+    original = Msg(800, pay('Cindy G.', '10.0'), NOW, Who(BOT, bot=True))
+    reset(Client({MHLARRY: [original], PICCASO: [old_copy]}))
+    did = await f.retract_payment(MHLARRY, 800, LARRY)
+    check('an older copy of the same name and amount is left alone', did is False)
+    check('and the books do not move', f.ledger_snapshot(PICCASO)[0] == 100.0,
+          str(f.ledger_snapshot(PICCASO)))
+
+    # -- crew command alerts ---------------------------------------------------
+    reset()
+    crew = Who(42, username='maynuddin233', first='May')
+    check('a crew /clear in a source group is reported',
+          await f.alert_crew_command(MHLARRY, 1, '/clear', crew))
+    check('with the group and who', any('CREW COMMAND' in t and 'maynuddin233' in t
+                                        and '/clear' in t for _, t, _, _ in dms), str(dms))
+    check('the same message is reported once',
+          not await f.alert_crew_command(MHLARRY, 1, '/clear', crew))
+    check('/add is reported', await f.alert_crew_command(MHLARRY, 2, '/add 10', crew))
+    check('/add-10 is reported', await f.alert_crew_command(MHLARRY, 3, '/add-10', crew))
+    check('/out is not', not await f.alert_crew_command(MHLARRY, 4, '/out 50 x', crew))
+    check('Larry himself is not', not await f.alert_crew_command(
+        MHLARRY, 5, '/clear', Who(LARRY)))
+    check('a bot is not', not await f.alert_crew_command(
+        MHLARRY, 6, '/clear', Who(77, bot=True)))
+    check('our own groups are not watched', not await f.alert_crew_command(
+        PICCASO, 7, '/clear', crew))
+    check('plain chatter is not', not await f.alert_crew_command(
+        MHLARRY, 8, 'ok done', crew))
+    check('nothing went into any group', not sent, str(sent))
+
+    # -- /tally ----------------------------------------------------------------
+    t0 = NOW - timedelta(days=2)
+    mins = lambda n: t0 + timedelta(minutes=n)
+    mbot = Who(5000, bot=True)
+    source = [  # newest first, as Telegram returns it
+        Msg(15, pay('Jennifer O.', '10.0', 75), mins(50), mbot),
+        Msg(14, pay('Ryan T.', '30.0', 65), mins(40), mbot, reacted=True),
+        Msg(13, pay('Amanda M.', '20.0', 35), mins(30), mbot),
+        Msg(12, pay('Janet P.', '15.0', 15), mins(20), mbot),
+        Msg(11, '/clear', mins(10), Who(42, username='crew')),
+        Msg(10, pay('Old P.', '99.0', 9999), mins(5), mbot),
+    ]
+    us = Who(BOT, bot=True)
+    target = [
+        Msg(103, pay('Amanda M.', '20.0', 35), mins(31), us),
+        Msg(102, pay('Janet P.', '15.0', 15), mins(21), us),
+        Msg(101, pay('Old P.', '99.0', 5000), mins(6), us),
+    ]
+    reset()
+    report = await f.build_tally(Client({MHLARRY: source, PICCASO: target}), MHLARRY)
+    check('the tally counts from the /clear', 'From the /clear' in report, report)
+    check('the gap is found', '10.00$ LOW' in report, report)
+    check('the missing payment is named', 'Jennifer O' in report.split('EXTRA')[0],
+          report)
+    check('your ❤ is not counted as missing', 'Ryan T' not in report.split('EXTRA')[0]
+          .split('MISSING')[1], report)
+    check('the old cycle is not counted', 'Old P' not in report, report)
+
+    target.insert(0, Msg(104, pay('Jennifer O.', '10.0', 45), mins(51), us))
+    report = await f.build_tally(Client({MHLARRY: source, PICCASO: target}), MHLARRY)
+    check('with it booked, the tally matches', 'MATCHES' in report, report)
+
+    print()
+    print('ALL PASSED' if not failures else f'{len(failures)} FAILED')
+    sys.exit(1 if failures else 0)
+
+
+asyncio.run(main())

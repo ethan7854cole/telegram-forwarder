@@ -20,7 +20,7 @@ tests/test.sh cashout           # only matching suites
 `tests/test.sh` picks an interpreter that has the packages (see the note on
 `python3` under Gotchas) and builds `.venv` only if none does.
 
-1946 checks across 44 suites, all stubbed — nothing touches Telegram, the
+1992 checks across 45 suites, all stubbed — nothing touches Telegram, the
 network, or the live groups. They cover the pre-existing behaviour as well as
 the new, so they are the guard against a change quietly altering something that
 already worked.
@@ -1460,6 +1460,47 @@ The two holds are not equivalent in cost. Deferring the Bot API poll loses
 backlog on the first poll. The userbot hold is genuinely deaf, which is what
 `catch_up()` exists to repair afterwards — and it repairs payments only, not
 cashout requests.
+
+## Remembered clients, crew command alerts, /tally (2026-12-19)
+
+**Remembered clients.** Some payers in the source groups are Larry's own
+clients, so their money is his. The list is kept in `_clients`: each name is
+`auto`, `ask` or `never`.
+- `auto`: the payment is NOT forwarded. The bot puts Larry's ❤ on the original
+  from the user account, so `/mymoney` counts it. Nothing reaches the target,
+  so there is no copy, no booking and no "adjusted" note. If the ❤ fails, the
+  payment is forwarded as normal and Larry is told, so money is never left off
+  both books.
+- `ask`: forwarded as normal, then Larry gets "Is this payment yours?" with
+  buttons. Yes calls `retract_payment(by_bot=True)` first and hearts the
+  original after it.
+- When Larry reacts by hand to a payment from a name not on the list, he is
+  offered "❤ Always / ❓ Ask me / No, never ask".
+
+Every ❤ the bot places is recorded in `_bot_hearted`. The reaction update that
+comes back from Larry's own account is ignored, so it can never retract an
+older copy that has the same name and amount. `retract_from_history` now only
+matches copies posted after the original, minus 2 minutes, for the same reason.
+`catch_up` hearts an auto client that was missed while the bot was down,
+instead of forwarding it.
+
+The list survives a deploy as a `👥 REMEMBERED CLIENTS` marker in Larry's
+private chat with the bot, written in the same way as the group switch.
+`recover_clients()` reads it at boot. The defaults are `CLIENTS_AUTO` and
+`CLIENTS_ASK` (names separated by `|`). Commands: `/clients`, and
+`/client auto|ask|never|remove NAME`. Buttons need `callback_query` in
+`allowed_updates`.
+
+**Crew command alerts.** Any command a non-bot, non-admin types in a SOURCE
+group is DMed to Larry, with the group, who sent it and the exact text.
+`/out` is skipped (`CMD_ALERT_SKIP`). This deliberately ignores the group
+switch, because a `/clear` in a group that is out of service still matters.
+
+**/tally [route].** Private and read-only. It counts from the crew's last
+`/clear` in the source group: the source's Total In change minus the target's
+should equal Larry's ❤ payments. It lists payments missing on our side, extra
+copies, and what was typed by hand. If our side reset after the `/clear`, the
+reset is detected as an unexplained drop in Total In.
 
 ## Gotchas
 
