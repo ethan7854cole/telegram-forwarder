@@ -7078,7 +7078,7 @@ def _sender_username(msg):
     return getattr(getattr(msg, 'sender', None), 'username', None)
 
 
-async def build_my_money(client, day):
+async def build_my_money(client, day, include_paused=False):
     """The user's own money for one Nepal day. Reads only.
 
     A cashout is THEIRS, not the user's, if it reached ANY group - relayed by
@@ -7090,7 +7090,7 @@ async def build_my_money(client, day):
     start, end = _report_window(day)
     out = {'day': day, 'groups': [], 'unreadable': []}
     live = [(h, asking) for h, asking in _CASHOUT_HANDLERS.items()
-            if not all(route_paused(a) for a in asking)]
+            if include_paused or not all(route_paused(a) for a in asking)]
 
     # Every group money can be booked into, read once.
     relays, by_hand, reversals = [], [], []
@@ -8131,6 +8131,76 @@ async def build_tally(client, rule_key):
 
 TALLY_ON_BOOT = os.getenv('TALLY_ON_BOOT', '1') not in ('0', 'false', 'False')
 TALLY_BOOT_DELAY = int(os.getenv('TALLY_BOOT_DELAY', '120'))
+MONEY_ON_BOOT = os.getenv('MONEY_ON_BOOT', '1') not in ('0', 'false', 'False')
+
+
+async def find_last_clear(client, rule_key):
+    """When the crew last typed /clear in a source group, or None."""
+    source = await _resolve_one(client, rule_key)
+    if source is None:
+        return None
+    async for msg in client.iter_messages(source, limit=TALLY_SCAN_LIMIT):
+        if _CLEAR_RE.match(msg.raw_text or ''):
+            sender = await msg.get_sender()
+            if not getattr(sender, 'bot', False):
+                return msg.date
+    return None
+
+
+async def build_money_since(client, since):
+    """Larry's own money from one moment to now, every route - including
+    routes out of service, since money is money. Reads only."""
+    money = lambda v: f"${v:,.2f}"
+    start_day = since.astimezone(LOCAL_TZ).date()
+    today = datetime.now(LOCAL_TZ).date()
+    days, payers, cashouts, unreadable = [], {}, [], set()
+    tot_in = tot_out = 0.0
+    day = start_day
+    while day <= today:
+        report = await build_my_money(client, day, include_paused=True)
+        unreadable.update(report['unreadable'])
+        d_in = d_out = 0.0
+        for g in report['groups']:
+            for d in g['deposits']:
+                if d['at'] < since:
+                    continue
+                d_in += d['amount']
+                key = (chat_name(g['handling']), d['from'])
+                n, v = payers.get(key, (0, 0.0))
+                payers[key] = (n + 1, v + d['amount'])
+            for u in g['unrelayed']:
+                if u['at'] < since or u['booked_to']:
+                    continue
+                d_out += u['amount']
+                cashouts.append((u['at'], u['amount'], u['text'],
+                                 chat_name(g['handling'])))
+        days.append((day, d_in, d_out))
+        tot_in += d_in
+        tot_out += d_out
+        day += timedelta(days=1)
+
+    stamp = since.astimezone(LOCAL_TZ).strftime('%d %b %I:%M %p')
+    lines = [f"💰 YOUR MONEY — since {stamp}", "",
+             "BY DAY            in          out         net"]
+    for day, d_in, d_out in days:
+        lines.append(f"  {day:%d %b}   {money(d_in):>10}  {money(d_out):>10}  "
+                     f"{money(d_in - d_out):>10}")
+    lines += ["", "❤ PAYMENTS YOURS, BY PAYER"]
+    for (group, name), (n, v) in sorted(payers.items(), key=lambda kv: -kv[1][1]):
+        lines.append(f"  {name} ({group}): {n} = {money(v)}")
+    if not payers:
+        lines.append("  none")
+    lines += ["", f"📤 YOUR CASHOUTS (not booked to any group): {len(cashouts)}"]
+    for at, amount, text, group in sorted(cashouts):
+        lines.append(f"  {at.astimezone(LOCAL_TZ):%d %b %I:%M %p}  {money(amount)}  "
+                     f"{group}  {text}")
+    lines += ["", f"TOTAL IN (yours): {money(tot_in)}",
+              f"TOTAL OUT (yours): {money(tot_out)}",
+              f"NET FOR YOU: {money(tot_in - tot_out)}"]
+    if unreadable:
+        lines += ["", "⚠️ Could not read: " + ', '.join(sorted(unreadable))
+                  + " — those figures are missing, not zero."]
+    return '\n'.join(lines)
 
 
 async def boot_tally(client):
@@ -8153,6 +8223,27 @@ async def boot_tally(client):
                 await send_group(ADMIN_ID, part)
         except Exception as e:
             print(f"⚠️ [TALLY] DM failed: {e}", flush=True)
+    if not MONEY_ON_BOOT:
+        return
+    try:
+        since = None
+        for rule_key in FORWARD_RULES:
+            since = await find_last_clear(client, rule_key)
+            if since:
+                break
+        if since is None:
+            print("💰 [MONEY] no /clear found - no since-report", flush=True)
+            return
+        text = await build_money_since(client, since)
+    except Exception as e:
+        text = f"⚠️ Money report since the /clear failed: {e}"
+    for line in text.splitlines():
+        print(f"💰 [MONEY] {line}", flush=True)
+    try:
+        for part in split_message(text):
+            await send_group(ADMIN_ID, part)
+    except Exception as e:
+        print(f"⚠️ [MONEY] DM failed: {e}", flush=True)
 
 
 @bot.message_handler(commands=['tally'])
