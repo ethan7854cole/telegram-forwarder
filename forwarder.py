@@ -8602,6 +8602,56 @@ async def fix_cashouts(client):
         log(f"Krista booking failed, nothing booked: {e}")
 
 
+CORRECTION_GROUP, CORRECTION_AMOUNT = -5350880041, 18.97
+CORRECTION_NOTE = ("Correction: 3 payments that came in were never booked here "
+                   "(3.38$ on 05 Dec, 9.50$ on 06 Dec, 20.00$ on 16 Dec) plus a "
+                   "0.09$ correction, less 14.00$ counted twice. Net +18.97$.")
+
+
+async def book_correction(client):
+    """One-off, approved 2026-12-20: +18.97$ into CHIME PICCASO's Total In,
+    booked through the ledger in the shape /add posts. Once only."""
+    if os.getenv('BOOK_CORRECTION', '1') in ('0', 'false', 'False'):
+        return
+    log = lambda m: print(f"🧾 [CORRECTION] {m}", flush=True)
+    try:
+        ent = await _resolve_one(client, CORRECTION_GROUP)
+        latest = None
+        async for msg in client.iter_messages(ent, limit=300):
+            text = msg.raw_text or ''
+            if getattr(msg, 'sender_id', None) != BOT_ID:
+                continue
+            if msg.date >= FIX_SINCE and 'Net +18.97$' in text:
+                log("already booked - nothing to do")
+                return
+            if latest is None:
+                ti, to = parse_totals(text)
+                if ti is not None and to is not None:
+                    latest = (round(ti, 2), round(to, 2))
+        before = ledger_snapshot(CORRECTION_GROUP)
+        if latest is None or latest != (round(before[0], 2), round(before[1], 2)):
+            log(f"NOT booking - ledger {before} does not match the group's last "
+                f"totals {latest}")
+            await notify_admin("🧾 +18.97$ correction NOT booked: the ledger and "
+                               "the group's last totals differ. Nothing posted.")
+            return
+        after = (before[0] + CORRECTION_AMOUNT, before[1])
+        text = (f"💰 Deposit = +{CORRECTION_AMOUNT:,.2f}$\n\n📊 Group Total:\n"
+                f"➕ Total In : {after[0]:,.2f}$\n➖ Total Out: {after[1]:,.2f}$\n\n"
+                + CORRECTION_NOTE)
+        sent = await send_group(CORRECTION_GROUP, text)
+        if not sent:
+            log("NOT posted (group paused or send refused) - books unchanged")
+            return
+        ledger_commit(CORRECTION_GROUP, after, " (correction +18.97)")
+        log(f"BOOKED +{CORRECTION_AMOUNT:,.2f}$ in {chat_name(CORRECTION_GROUP)}: "
+            f"Total In {before[0]:,.2f} -> {after[0]:,.2f}")
+        await notify_admin(f"🧾 Booked +18.97$ in {chat_name(CORRECTION_GROUP)}: "
+                           f"Total In {before[0]:,.2f}$ → {after[0]:,.2f}$")
+    except Exception as e:
+        log(f"failed, nothing booked: {e}")
+
+
 async def probe_14(client):
     """One-off, read-only: every row on both sides that could hold the last
     $14 of the GROUP 2 / CHIME PICCASO gap. Logged as [PROBE]."""
@@ -8642,6 +8692,7 @@ async def boot_tally(client):
     log so it can be read without anyone typing /tally. Read-only."""
     await asyncio.sleep(TALLY_BOOT_DELAY)
     await fix_cashouts(client)
+    await book_correction(client)
     await probe_14(client)
     for rule_key in list(FORWARD_RULES):
         # Paused routes too: the money that went through them before the pause
