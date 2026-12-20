@@ -7922,6 +7922,49 @@ def _in_before(text):
     return total_in
 
 
+def _message_link(chat_id, message_id):
+    """t.me link to a message in a supergroup - opens for any member."""
+    text = str(chat_id)
+    if message_id is None or not text.startswith('-100'):
+        return None
+    return f"https://t.me/c/{text[4:]}/{message_id}"
+
+
+def _short(text):
+    first = ' '.join((text or '').split())
+    m = re.search(r'(You received \S+ from [^0-9]+?)\s+\d', first)
+    if m:
+        return m.group(1)
+    return first[:60]
+
+
+def _total_jumps(rows, deleted_ok):
+    """Oldest-first (date, text, id) totals messages -> every place where a
+    message's Total In before its own movement is not the previous message's
+    Total In after it.
+
+    On our side a retraction deletes the copy and leaves its note, so the note
+    rises by exactly its own amount - that is expected and not listed
+    (deleted_ok). A drop on our side is a reset and starts the count again."""
+    jumps, prev = [], None
+    for date, text, _ in rows:
+        before, after_in = _in_before(text), parse_totals(text)[0]
+        if before is None or after_in is None:
+            continue
+        if prev is not None:
+            jump = before - prev
+            if abs(jump) > 0.005:
+                adj = _REPORT_ADJ_RE.search(text)
+                explained = (deleted_ok and adj and adj.group(1).lower() == 'in'
+                             and abs(abs(_to_float(adj.group(2))) - jump) < 0.005)
+                if deleted_ok and jump < -0.005 and abs(jump) > 500:
+                    jumps.clear()       # our side reset: count from here
+                elif not explained:
+                    jumps.append((date, jump, _short(text)))
+        prev = after_in
+    return jumps
+
+
 async def build_tally(client, rule_key):
     """The comparison as text, or an explanation of why it could not be done."""
     target = FORWARD_RULES[rule_key][0]
@@ -7944,7 +7987,7 @@ async def build_tally(client, rule_key):
     since = clear_msg.date
     after.reverse()
 
-    payments, mine, crew_cmds = [], [], []
+    payments, mine, crew_cmds, src_totals = [], [], [], []
     src_start = src_end = None
     for msg in after:
         text = msg.raw_text or ''
@@ -7956,6 +7999,8 @@ async def build_tally(client, rule_key):
             continue
         total_in = parse_totals(text)[0]
         amount = parse_received_amount(text)
+        if total_in is not None:
+            src_totals.append((msg.date, text, msg.id))
         if amount is None:
             if total_in is not None:
                 src_end = total_in
@@ -7964,10 +8009,12 @@ async def build_tally(client, rule_key):
             if src_start is None:
                 src_start = total_in - amount
             src_end = total_in
-        row = (msg.date, amount, payer_name(text) or '?', _catchup_signature(text))
+        row = (msg.date, amount, payer_name(text) or '?', _catchup_signature(text),
+               msg.id)
         (mine if _larry_reacted(msg) else payments).append(row)
 
     copies, hand, totals_seen, adjustments = Counter(), [], [], []
+    totals_dated, all_copies = [], []
     copy_rows = {}
     async for msg in client.iter_messages(dest, limit=TALLY_SCAN_LIMIT):
         if msg.date < since:
@@ -7980,7 +8027,10 @@ async def build_tally(client, rule_key):
             continue
         if parse_totals(text)[0] is not None:
             totals_seen.append(text)
+            totals_dated.append((msg.date, text, msg.id))
         if parse_received_amount(text) is not None:
+            all_copies.append((msg.date, parse_received_amount(text),
+                               payer_name(text) or '?'))
             sig = _catchup_signature(text)
             copies[sig] += 1
             copy_rows.setdefault(sig, (msg.date, parse_received_amount(text),
@@ -8041,7 +8091,22 @@ async def build_tally(client, rule_key):
                      f"{'LOW' if gap > 0 else 'HIGH'} after your ❤ payments.")
     lines += ["", f"MISSING on their side (came in, not yours, never booked): "
                   f"{len(missing)} = {sum(r[1] for r in missing):,.2f}$"]
-    lines += [f"  {day(d)}  {a:,.2f}$  {n}" for d, a, n, _ in missing] or ['  none']
+    for d, a, n, _, mid in missing:
+        lines.append(f"  {day(d)}  {a:,.2f}$  {n}")
+        link = _message_link(rule_key, mid)
+        if link:
+            lines.append(f"     original: {link}")
+        near = [c for c in all_copies
+                if abs((c[0] - d).total_seconds()) <= 86400
+                and (abs(c[1] - a) < 0.005 or client_key(c[2]) == client_key(n))]
+        near.sort(key=lambda c: abs((c[0] - d).total_seconds()))
+        if near:
+            for cd, ca, cn in near[:3]:
+                lines.append(f"     nearest on their side: {day(cd)}  {ca:,.2f}$  {cn}")
+        else:
+            lines.append("     nothing like it on their side within a day")
+    if not missing:
+        lines.append('  none')
     lines += ["", f"EXTRA on their side: {len(leftover)} = "
                   f"{sum(r[1] for r in leftover):,.2f}$"]
     lines += [f"  {day(d)}  {a:,.2f}$  {n} ({why})"
@@ -8050,6 +8115,14 @@ async def build_tally(client, rule_key):
     lines += [f"  {day(d)}  {k} {v}" for d, k, v in sorted(hand)] or ['  none']
     lines += [f"Total In adjusted down {len(adjustments)} time(s) = "
               f"{sum(adjustments):,.2f}$ (your ❤ retractions and any /add -N)"]
+    src_jumps = _total_jumps(src_totals, deleted_ok=False)
+    tgt_jumps = _total_jumps(list(reversed(totals_dated)), deleted_ok=True)
+    lines += ["", "UNEXPLAINED JUMPS in Total In (a message's before-figure not "
+                  "matching the one above it):"]
+    lines += [f"  source  {day(d)}  {j:+,.2f}$  at: {w}" for d, j, w in src_jumps]
+    lines += [f"  theirs  {day(d)}  {j:+,.2f}$  at: {w}" for d, j, w in tgt_jumps]
+    if not src_jumps and not tgt_jumps:
+        lines.append('  none')
     if crew_cmds:
         lines += ["", "Crew commands in the source since the /clear:"]
         lines += [f"  {day(d)}  {t}" for d, t in crew_cmds]

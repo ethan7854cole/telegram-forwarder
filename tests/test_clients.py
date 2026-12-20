@@ -315,6 +315,13 @@ async def main():
     check('your ❤ is not counted as missing', 'Ryan T' not in report.split('EXTRA')[0]
           .split('MISSING')[1], report)
     check('the old cycle is not counted', 'Old P' not in report, report)
+    check('the missing payment links to its original',
+          'https://t.me/c/3894781195/15' in report, report)
+    check('and says nothing like it reached their side',
+          'nothing like it on their side' in report, report)
+    check('no unexplained jumps in clean books',
+          report.split('UNEXPLAINED JUMPS')[1].split('Crew')[0].strip().endswith('none'),
+          report)
 
     target.insert(0, Msg(104, pay('Jennifer O.', '10.0', 45), mins(51), us))
     report = await f.build_tally(Client({MHLARRY: source, PICCASO: target}), MHLARRY)
