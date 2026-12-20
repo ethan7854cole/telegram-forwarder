@@ -8318,66 +8318,108 @@ async def build_money_since(client, since):
     return '\n'.join(lines)
 
 
-# Cashouts the crew paid that never reached the group that asked, booked by
-# the bot once, with the user's go-ahead (2026-12-20). Each item is
-# GROUP|TEXT, items split by ';;', a newline in TEXT written as \n. The text is
-# what a normal relay looks like - figure and cashtag only, nothing else.
-# Posted once: a bot message with the same text in that group since
-# BOOK_ONCE_SINCE means it is done. A paused group is held, not forced, and is
-# tried again on the next start.
-BOOK_ONCE = os.getenv('BOOK_ONCE',
-    '-5350880041|/out 200\\n$thumper81;;'
-    '-5580596463|/out 75\\n$Krista-Reule-1')
-BOOK_ONCE_SINCE = datetime.fromisoformat(
-    os.getenv('BOOK_ONCE_SINCE', '2026-12-20T00:00:00+00:00'))
+# One-off cashout fixes, with the user's go-ahead (2026-12-20).
+#
+# 1. A plain "/out 200 $thumper81" was posted into CHIME PICCASO by the bot.
+#    The bot never sees its own messages, so it booked nothing - and Ethan had
+#    already booked that cashout by hand. The stray message is deleted so
+#    nobody reads it as a second cashout.
+# 2. Krista-Reule-1 $75 (29 Nov 10:24 AM, paid in Chime Rev) never reached
+#    CHIME GAFFER. CHIME GAFFER is searched for any sign of it first; only if
+#    there is none is it booked, once, through the ledger in the shape /out
+#    posts - even though the group is paused, because the user asked for it.
+FIX_SINCE = datetime.fromisoformat('2026-12-20T00:00:00+00:00')
+STRAY_GROUP, STRAY_TEXT = -5350880041, '/out 200 $thumper81'
+LATE_GROUP, LATE_AMOUNT, LATE_TAG = -5580596463, 75.0, 'krista'
+LATE_PAID_AT = datetime.fromisoformat('2026-11-29T04:39:00+00:00')   # 10:24 AM NPT
+FIX_CASHOUTS = os.getenv('FIX_CASHOUTS', '1') not in ('0', 'false', 'False')
+_late_note = 'Late booking: $Krista-Reule-1 cashout of 29 Nov'
 
 
-def _book_once_items():
-    items = []
-    for raw in BOOK_ONCE.split(';;'):
-        if '|' not in raw:
-            continue
-        group, text = raw.split('|', 1)
-        try:
-            items.append((int(group.strip()), text.replace('\\n', '\n').strip()))
-        except ValueError:
-            continue
-    return items
+def _ledger_line(amount, after):
+    return (f"📤 Out = -{amount:,.2f}$\n\n📊 Group Total:\n"
+            f"➕ Total In : {after[0]:,.2f}$\n➖ Total Out: {after[1]:,.2f}$")
 
 
-async def book_once(client):
-    for group, text in _book_once_items():
-        norm = ' '.join(text.split())
-        if chat_paused(group):
-            print(f"🧾 [BOOK] {chat_name(group)} is paused - holding: {norm}", flush=True)
-            continue
-        try:
-            entity = await _resolve_one(client, group)
-            done = False
-            async for msg in client.iter_messages(entity, limit=500):
-                if msg.date < BOOK_ONCE_SINCE:
-                    break
-                if (getattr(msg, 'sender_id', None) == BOT_ID
-                        and ' '.join((msg.raw_text or '').split()) == norm):
-                    done = True
-                    break
-            if done:
-                print(f"🧾 [BOOK] already in {chat_name(group)}: {norm}", flush=True)
-                continue
-            sent = await send_group(group, text)
-            print(f"🧾 [BOOK] {'posted' if sent else 'NOT posted'} in "
-                  f"{chat_name(group)}: {norm}", flush=True)
-            if sent:
-                await notify_admin(f"🧾 Booked in {chat_name(group)}: {norm}")
-        except Exception as e:
-            print(f"⚠️ [BOOK] {chat_name(group)}: {e}", flush=True)
+async def fix_cashouts(client):
+    if not FIX_CASHOUTS:
+        return
+    log = lambda m: print(f"🧾 [FIX] {m}", flush=True)
+    # 1. the stray text
+    try:
+        entity = await _resolve_one(client, STRAY_GROUP)
+        async for msg in client.iter_messages(entity, limit=500):
+            if msg.date < FIX_SINCE:
+                break
+            if (getattr(msg, 'sender_id', None) == BOT_ID
+                    and ' '.join((msg.raw_text or '').split()) == STRAY_TEXT):
+                await bot.delete_message(STRAY_GROUP, msg.id)
+                log(f"deleted the stray '{STRAY_TEXT}' (msg {msg.id}) in "
+                    f"{chat_name(STRAY_GROUP)}")
+    except Exception as e:
+        log(f"could not delete the stray message: {e}")
+
+    # 2. Krista's 75 - proof first
+    try:
+        entity = await _resolve_one(client, LATE_GROUP)
+        hits, latest_totals, done = [], None, False
+        async for msg in client.iter_messages(entity, limit=TALLY_SCAN_LIMIT):
+            if msg.date < LATE_PAID_AT - timedelta(minutes=10):
+                break
+            text = msg.raw_text or ''
+            flat = ' '.join(text.split())
+            from_bot = getattr(msg, 'sender_id', None) == BOT_ID
+            if from_bot and latest_totals is None:
+                ti, to = parse_totals(text)
+                if ti is not None and to is not None:
+                    latest_totals = (ti, to, msg.date)
+            if from_bot and msg.date >= FIX_SINCE and flat.startswith(
+                    f"📤 Out = -{LATE_AMOUNT:,.2f}$") and _late_note in flat:
+                done = True
+            if LATE_TAG in flat.lower():
+                hits.append((msg.date, 'names her', flat[:80]))
+            elif _OUT_CMD_RE.search(text) and out_amount(text) == LATE_AMOUNT:
+                who = 'bot relay' if from_bot else 'typed'
+                if from_bot and _out_tag(text):
+                    continue        # a relay for somebody else, by its cashtag
+                hits.append((msg.date, who, flat[:80]))
+        when = lambda d: d.astimezone(LOCAL_TZ).strftime('%d %b %I:%M %p')
+        log(f"searched {chat_name(LATE_GROUP)} from {when(LATE_PAID_AT)} for the "
+            f"{LATE_AMOUNT:,.2f}$ Krista-Reule cashout")
+        if done:
+            log("already booked by this fix - nothing to do")
+            return
+        if hits:
+            for d, why, flat in hits:
+                log(f"  possible booking: {when(d)}  {why}  {flat}")
+            log("NOT booking - check the lines above")
+            await notify_admin("🧾 Krista-Reule $75: possible earlier booking in "
+                               f"{chat_name(LATE_GROUP)} - not booked again.")
+            return
+        log("  nothing - no /out 75 and no mention of her anywhere")
+        before = ledger_snapshot(LATE_GROUP)
+        if latest_totals is None or (round(latest_totals[0], 2), round(latest_totals[1], 2)) \
+                != (round(before[0], 2), round(before[1], 2)):
+            log(f"NOT booking - the ledger {before} does not match the group's "
+                f"last totals {latest_totals}")
+            return
+        after = (before[0], before[1] + LATE_AMOUNT)
+        text = _ledger_line(LATE_AMOUNT, after) + f"\n\n{_late_note}"
+        await bot.send_message(LATE_GROUP, text)     # past the pause, on purpose
+        ledger_commit(LATE_GROUP, after, f" {_late_note}")
+        log(f"BOOKED {LATE_AMOUNT:,.2f}$ out in {chat_name(LATE_GROUP)}: "
+            f"Total Out {before[1]:,.2f} -> {after[1]:,.2f}")
+        await notify_admin(f"🧾 Booked Krista-Reule $75 in {chat_name(LATE_GROUP)}: "
+                           f"Total Out {before[1]:,.2f}$ → {after[1]:,.2f}$")
+    except Exception as e:
+        log(f"Krista booking failed, nothing booked: {e}")
 
 
 async def boot_tally(client):
     """After every start: every route's tally to Larry privately, and into the
     log so it can be read without anyone typing /tally. Read-only."""
     await asyncio.sleep(TALLY_BOOT_DELAY)
-    await book_once(client)
+    await fix_cashouts(client)
     for rule_key in list(FORWARD_RULES):
         # Paused routes too: the money that went through them before the pause
         # still has to tally, and reading changes nothing.

@@ -34,7 +34,7 @@ def main():
                # The remembered-client lists are owned by test_clients.py, which
                # sets its own. Every other suite runs with nobody remembered, so
                # a fixture name that happens to be a real client changes nothing.
-               CLIENTS_AUTO='', CLIENTS_ASK='', TALLY_SINCE='', BOOK_ONCE='')
+               CLIENTS_AUTO='', CLIENTS_ASK='', TALLY_SINCE='', FIX_CASHOUTS='0')
     total = failed = 0
     broken = []
 
