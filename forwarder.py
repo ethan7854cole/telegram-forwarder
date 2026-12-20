@@ -7057,6 +7057,7 @@ async def clear_open_cashouts():
 
 
 # Larry's "/out -30" - a booking taken back off a group's Total Out.
+_LEDGER_OUT_RE = re.compile(r'📤\s*Out\s*=\s*-\s*([\d,]+(?:\.\d+)?)\$')
 _OUT_REVERSAL_RE = re.compile(r'/out(?:@\w+)?\s+-\s*\$?\s*([\d,]+(?:\.\d+)?)', re.I)
 
 
@@ -7093,7 +7094,7 @@ async def build_my_money(client, day, include_paused=False):
             if include_paused or not all(route_paused(a) for a in asking)]
 
     # Every group money can be booked into, read once.
-    relays, by_hand, reversals = [], [], []
+    relays, by_hand, reversals, ledger_outs = [], [], [], []
     booking_groups = {g for _, asking in live for g in asking}
     if include_paused:
         booking_groups |= set(BOOKING_EXTRA_GROUPS)
@@ -7105,6 +7106,11 @@ async def build_my_money(client, day, include_paused=False):
             continue
         for m in t_rows:
             text = m.raw_text or ''
+            booked = _LEDGER_OUT_RE.search(text) if _sender_id(m) == BOT_ID else None
+            if booked:
+                ledger_outs.append({'at': m.date, 'amount': _to_float(booked.group(1)),
+                                    'group': group, 'tag': None, 'id': (group, m.id)})
+                continue
             if not _OUT_CMD_RE.search(text):
                 continue
             entry = {'at': m.date, 'amount': out_amount(text), 'group': group,
@@ -7117,6 +7123,14 @@ async def build_my_money(client, day, include_paused=False):
                 relays.append(entry)
             elif _sender_id(m) in LEDGER_ADMINS:
                 by_hand.append(entry)
+
+    # An Out line the bot posted right after a /out (relayed or typed) is that
+    # /out's own booking. What is left is money booked some other way - from a
+    # screenshot (Krista-Reule $75, 29 Nov) - and can be matched to a payout.
+    cmds = [(r['group'], r['amount'], r['at']) for r in relays + by_hand]
+    ledger_outs = [o for o in ledger_outs if not any(
+        g == o['group'] and a == o['amount'] and 0 <= (o['at'] - at).total_seconds() <= 120
+        for g, a, at in cmds)]
 
     payouts = []
     for handling, asking in live:
@@ -7182,6 +7196,10 @@ async def build_my_money(client, day, include_paused=False):
         hit = claim(p, by_hand, MYMONEY_HAND_HOURS * 3600)
         if hit is not None:
             p['reached'], p['how'], p['booked_at'] = hit['group'], 'booked by hand', hit['at']
+            continue
+        hit = claim(p, ledger_outs, MYMONEY_HAND_HOURS * 3600)
+        if hit is not None:
+            p['reached'], p['how'], p['booked_at'] = hit['group'], 'booked from a screenshot', hit['at']
     for p in payouts:                   # relayed, then taken back by Larry: his
         if p['how'] != 'relayed':
             continue
@@ -8184,6 +8202,26 @@ CASHOUT_THEIRS = os.getenv('CASHOUT_THEIRS',
     '|-1004298140797:2026-12-03:300|-1004298140797:2026-12-05:414')
 
 
+# Cashouts the user has confirmed are booked on their group, whatever the
+# matcher found: TAG@YYYY-MM-DD (the day the crew paid it).
+CASHOUT_BOOKED = os.getenv('CASHOUT_BOOKED',
+    'thumper81@2026-12-16|Krista-Reule@2026-11-29')
+
+
+def cashout_confirmed_booked(tag, at):
+    key = _tag_key(tag)
+    day = at.astimezone(LOCAL_TZ).strftime('%Y-%m-%d')
+    for item in CASHOUT_BOOKED.split('|'):
+        if '@' not in item:
+            continue
+        t, d = item.rsplit('@', 1)
+        t = _tag_key(t)
+        if d.strip() == day and key and (key == t or (min(len(key), len(t)) >= 6
+                                         and (key.startswith(t) or t.startswith(key)))):
+            return True
+    return False
+
+
 def _payee_rules(raw):
     tags, untagged = [], set()
     for item in raw.split('|'):
@@ -8263,6 +8301,9 @@ async def build_money_since(client, since):
                 if u['booked_to']:
                     booked.append(row)
                     continue
+                if cashout_confirmed_booked(u.get('tag'), u['at']):
+                    booked.append(row[:5] + ('its group (confirmed by you)', None))
+                    continue
                 owner = cashout_owner(u.get('tag'), u.get('src'), u['at'], u['amount'])
                 if owner == 'theirs':
                     theirs_open.append(row)
@@ -8332,7 +8373,7 @@ FIX_SINCE = datetime.fromisoformat('2026-12-20T00:00:00+00:00')
 STRAY_GROUP, STRAY_TEXT = -5350880041, '/out 200 $thumper81'
 LATE_GROUP, LATE_AMOUNT, LATE_TAG = -5580596463, 75.0, 'krista'
 LATE_PAID_AT = datetime.fromisoformat('2026-11-29T04:39:00+00:00')   # 10:24 AM NPT
-FIX_CASHOUTS = os.getenv('FIX_CASHOUTS', '1') not in ('0', 'false', 'False')
+FIX_CASHOUTS = os.getenv('FIX_CASHOUTS', '0') not in ('0', 'false', 'False')
 _late_note = 'Late booking: $Krista-Reule-1 cashout of 29 Nov'
 
 

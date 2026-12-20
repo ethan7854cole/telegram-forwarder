@@ -153,6 +153,12 @@ async def main():
     check('an untagged cashout by its day and figure',
           f.cashout_owner(None, VEN, _at('2026-12-04'), 90) == 'mine'
           and f.cashout_owner(None, VEN, _at('2026-12-05'), 414) == 'theirs')
+    check('a cashout you confirmed booked is booked',
+          f.cashout_confirmed_booked('$thumper81', _at('2026-12-16'))
+          and f.cashout_confirmed_booked('$Krista-Reule-1', _at('2026-11-29'))
+          and not f.cashout_confirmed_booked('$thumper81', _at('2026-12-06')))
+    check('a screenshot booking line is read',
+          f._LEDGER_OUT_RE.search('📤 Out = -75.00$\n\n📊 Group Total:').group(1) == '75.00')
     check('nobody said: not confirmed',
           f.cashout_owner('$Somebody-New-1', VEN, _at('2026-12-19'), 20) is None
           and f.cashout_owner(None, VEN, _at('2026-12-19'), 90) is None)
