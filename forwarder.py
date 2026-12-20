@@ -8538,11 +8538,47 @@ async def fix_cashouts(client):
         log(f"Krista booking failed, nothing booked: {e}")
 
 
+async def probe_14(client):
+    """One-off, read-only: every row on both sides that could hold the last
+    $14 of the GROUP 2 / CHIME PICCASO gap. Logged as [PROBE]."""
+    if os.getenv('PROBE_14', '1') in ('0', 'false', 'False'):
+        return
+    names = ('cayce p', 'shana b', 'cynthia l')
+    windows = [(datetime.fromisoformat(a), datetime.fromisoformat(b)) for a, b in (
+        ('2026-11-28T17:00:00+00:00', '2026-11-29T02:00:00+00:00'),
+        ('2026-12-04T18:15:00+00:00', '2026-12-05T06:15:00+00:00'),
+        ('2026-12-12T04:15:00+00:00', '2026-12-12T16:15:00+00:00'),
+        ('2026-12-15T20:45:00+00:00', '2026-12-16T08:45:00+00:00'))]
+    for group in (-1003894781195, -5350880041):
+        try:
+            ent = await _resolve_one(client, group)
+            rows = []
+            async for msg in client.iter_messages(ent, limit=TALLY_SCAN_LIMIT):
+                if msg.date < windows[0][0]:
+                    break
+                if not any(lo <= msg.date <= hi for lo, hi in windows):
+                    continue
+                text = ' '.join((msg.raw_text or '').split())
+                low = text.lower()
+                early = msg.date <= windows[0][1]
+                if not (early or any(n in low for n in names) or ' 14.0' in text
+                        or '14.00$' in text):
+                    continue
+                ti = parse_totals(msg.raw_text or '')[0]
+                rows.append(f"{msg.date.astimezone(LOCAL_TZ):%d %b %I:%M:%S %p} "
+                            f"#{msg.id} in={ti} {text[:110]}")
+            for r in reversed(rows):
+                print(f"🔎 [PROBE] [{chat_name(group)}] {r}", flush=True)
+        except Exception as e:
+            print(f"🔎 [PROBE] {chat_name(group)} failed: {e}", flush=True)
+
+
 async def boot_tally(client):
     """After every start: every route's tally to Larry privately, and into the
     log so it can be read without anyone typing /tally. Read-only."""
     await asyncio.sleep(TALLY_BOOT_DELAY)
     await fix_cashouts(client)
+    await probe_14(client)
     for rule_key in list(FORWARD_RULES):
         # Paused routes too: the money that went through them before the pause
         # still has to tally, and reading changes nothing.
