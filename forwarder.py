@@ -7978,18 +7978,41 @@ async def build_tally(client, rule_key):
     if source is None or dest is None:
         return f"⚠️ Could not open {chat_name(rule_key)} or {chat_name(target)}."
 
-    clear_msg, after = None, []
+    # Every route counts from the SAME moment: the crew's /clear of 28 Nov
+    # 11:39 PM (TALLY_SINCE). A /clear found within half an hour of it is used
+    # to the second; a route with none there still starts at that moment, and
+    # a later /clear in one group never moves its start on its own.
+    clear_msg, after, collected = None, [], []
     async for msg in client.iter_messages(source, limit=TALLY_SCAN_LIMIT):
-        if _CLEAR_RE.match(msg.raw_text or ''):
+        collected.append(msg)
+        if TALLY_SINCE is not None and msg.date < TALLY_SINCE - timedelta(minutes=30):
+            break
+        if TALLY_SINCE is None and _CLEAR_RE.match(msg.raw_text or ''):
             sender = await msg.get_sender()
             if not getattr(sender, 'bot', False):
                 clear_msg = msg
                 break
-        after.append(msg)
-    if clear_msg is None:
-        return (f"⚠️ No /clear found in the last {TALLY_SCAN_LIMIT} messages of "
-                f"{chat_name(rule_key)} - nothing to count from.")
-    since = clear_msg.date
+    if TALLY_SINCE is not None:
+        near = []
+        for msg in collected:
+            if (_CLEAR_RE.match(msg.raw_text or '')
+                    and abs((msg.date - TALLY_SINCE).total_seconds()) <= 1800):
+                sender = await msg.get_sender()
+                if not getattr(sender, 'bot', False):
+                    near.append(msg)
+        if near:
+            clear_msg = min(near, key=lambda m: abs((m.date - TALLY_SINCE).total_seconds()))
+            since = clear_msg.date
+            after = [m for m in collected if m.id > clear_msg.id]
+        else:
+            since = TALLY_SINCE
+            after = [m for m in collected if m.date >= TALLY_SINCE]
+    else:
+        if clear_msg is None:
+            return (f"⚠️ No /clear found in the last {TALLY_SCAN_LIMIT} messages of "
+                    f"{chat_name(rule_key)} - nothing to count from.")
+        since = clear_msg.date
+        after = collected[:-1]
     after.reverse()
 
     payments, mine, crew_cmds, src_totals = [], [], [], []
@@ -8136,6 +8159,8 @@ async def build_tally(client, rule_key):
 
 TALLY_ON_BOOT = os.getenv('TALLY_ON_BOOT', '1') not in ('0', 'false', 'False')
 TALLY_BOOT_DELAY = int(os.getenv('TALLY_BOOT_DELAY', '120'))
+_tally_since = os.getenv('TALLY_SINCE', '2026-11-28T17:54:00+00:00').strip()
+TALLY_SINCE = datetime.fromisoformat(_tally_since) if _tally_since else None
 MONEY_ON_BOOT = os.getenv('MONEY_ON_BOOT', '1') not in ('0', 'false', 'False')
 
 
@@ -8298,12 +8323,12 @@ async def boot_tally(client):
     log so it can be read without anyone typing /tally. Read-only."""
     await asyncio.sleep(TALLY_BOOT_DELAY)
     for rule_key in list(FORWARD_RULES):
-        if route_paused(rule_key):
-            print(f"📒 [TALLY] {chat_name(rule_key)} is out of service - skipped",
-                  flush=True)
-            continue
+        # Paused routes too: the money that went through them before the pause
+        # still has to tally, and reading changes nothing.
         try:
             text = await build_tally(client, rule_key)
+            if route_paused(rule_key):
+                text = "(route paused now - counted anyway)\n" + text
         except Exception as e:
             text = f"⚠️ Tally for {chat_name(rule_key)} failed: {e}"
         for line in text.splitlines():
