@@ -8318,10 +8318,66 @@ async def build_money_since(client, since):
     return '\n'.join(lines)
 
 
+# Cashouts the crew paid that never reached the group that asked, booked by
+# the bot once, with the user's go-ahead (2026-12-20). Each item is
+# GROUP|TEXT, items split by ';;', a newline in TEXT written as \n. The text is
+# what a normal relay looks like - figure and cashtag only, nothing else.
+# Posted once: a bot message with the same text in that group since
+# BOOK_ONCE_SINCE means it is done. A paused group is held, not forced, and is
+# tried again on the next start.
+BOOK_ONCE = os.getenv('BOOK_ONCE',
+    '-5350880041|/out 200\\n$thumper81;;'
+    '-5580596463|/out 75\\n$Krista-Reule-1')
+BOOK_ONCE_SINCE = datetime.fromisoformat(
+    os.getenv('BOOK_ONCE_SINCE', '2026-12-20T00:00:00+00:00'))
+
+
+def _book_once_items():
+    items = []
+    for raw in BOOK_ONCE.split(';;'):
+        if '|' not in raw:
+            continue
+        group, text = raw.split('|', 1)
+        try:
+            items.append((int(group.strip()), text.replace('\\n', '\n').strip()))
+        except ValueError:
+            continue
+    return items
+
+
+async def book_once(client):
+    for group, text in _book_once_items():
+        norm = ' '.join(text.split())
+        if chat_paused(group):
+            print(f"🧾 [BOOK] {chat_name(group)} is paused - holding: {norm}", flush=True)
+            continue
+        try:
+            entity = await _resolve_one(client, group)
+            done = False
+            async for msg in client.iter_messages(entity, limit=500):
+                if msg.date < BOOK_ONCE_SINCE:
+                    break
+                if (getattr(msg, 'sender_id', None) == BOT_ID
+                        and ' '.join((msg.raw_text or '').split()) == norm):
+                    done = True
+                    break
+            if done:
+                print(f"🧾 [BOOK] already in {chat_name(group)}: {norm}", flush=True)
+                continue
+            sent = await send_group(group, text)
+            print(f"🧾 [BOOK] {'posted' if sent else 'NOT posted'} in "
+                  f"{chat_name(group)}: {norm}", flush=True)
+            if sent:
+                await notify_admin(f"🧾 Booked in {chat_name(group)}: {norm}")
+        except Exception as e:
+            print(f"⚠️ [BOOK] {chat_name(group)}: {e}", flush=True)
+
+
 async def boot_tally(client):
     """After every start: every route's tally to Larry privately, and into the
     log so it can be read without anyone typing /tally. Read-only."""
     await asyncio.sleep(TALLY_BOOT_DELAY)
+    await book_once(client)
     for rule_key in list(FORWARD_RULES):
         # Paused routes too: the money that went through them before the pause
         # still has to tally, and reading changes nothing.
