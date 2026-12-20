@@ -8353,11 +8353,33 @@ async def fix_cashouts(client):
                 break
             if (getattr(msg, 'sender_id', None) == BOT_ID
                     and ' '.join((msg.raw_text or '').split()) == STRAY_TEXT):
-                await bot.delete_message(STRAY_GROUP, msg.id)
+                # A basic group numbers messages per account: the id Larry's
+                # account sees is not the bot's, so delete it as Larry.
+                await client.delete_messages(entity, [msg.id], revoke=True)
                 log(f"deleted the stray '{STRAY_TEXT}' (msg {msg.id}) in "
                     f"{chat_name(STRAY_GROUP)}")
     except Exception as e:
         log(f"could not delete the stray message: {e}")
+
+    # 2a. what both groups said around her cashout, for the record
+    try:
+        lo, hi = LATE_PAID_AT - timedelta(minutes=40), LATE_PAID_AT + timedelta(minutes=40)
+        for group in (-1002335630148, LATE_GROUP):
+            ent = await _resolve_one(client, group)
+            rows = []
+            async for msg in client.iter_messages(ent, offset_date=hi, limit=400):
+                if msg.date < lo:
+                    break
+                sender = await msg.get_sender()
+                who = ('BOT' if getattr(msg, 'sender_id', None) == BOT_ID else
+                       'bot' if getattr(sender, 'bot', False) else
+                       ('@' + (getattr(sender, 'username', None) or str(msg.sender_id))))
+                rows.append(f"{msg.date.astimezone(LOCAL_TZ):%d %b %I:%M:%S %p} {who}: "
+                            f"{' '.join((msg.raw_text or '[media]').split())[:90]}")
+            for r in reversed(rows):
+                log(f"[{chat_name(group)}] {r}")
+    except Exception as e:
+        log(f"context read failed: {e}")
 
     # 2. Krista's 75 - proof first
     try:
@@ -8376,7 +8398,8 @@ async def fix_cashouts(client):
             if from_bot and msg.date >= FIX_SINCE and flat.startswith(
                     f"📤 Out = -{LATE_AMOUNT:,.2f}$") and _late_note in flat:
                 done = True
-            if LATE_TAG in flat.lower():
+            if LATE_TAG in flat.lower() and (_OUT_CMD_RE.search(text)
+                                             or 'krista-reule' in flat.lower()):
                 hits.append((msg.date, 'names her', flat[:80]))
             elif _OUT_CMD_RE.search(text) and out_amount(text) == LATE_AMOUNT:
                 who = 'bot relay' if from_bot else 'typed'
