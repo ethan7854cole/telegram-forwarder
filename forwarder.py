@@ -7094,7 +7094,10 @@ async def build_my_money(client, day, include_paused=False):
 
     # Every group money can be booked into, read once.
     relays, by_hand, reversals = [], [], []
-    for group in {g for _, asking in live for g in asking}:
+    booking_groups = {g for _, asking in live for g in asking}
+    if include_paused:
+        booking_groups |= set(BOOKING_EXTRA_GROUPS)
+    for group in booking_groups:
         t_rows = await _report_scan(client, group, start,
                                     end + timedelta(hours=MYMONEY_HAND_HOURS))
         if t_rows is None:
@@ -7143,6 +7146,7 @@ async def build_my_money(client, day, include_paused=False):
             if amount is None or amount <= 0:
                 continue
             payouts.append({'at': m.date, 'amount': amount, 'tag': _out_tag(text),
+                            'link': _message_link(handling, m.id), 'src': handling,
                             'text': ' '.join(text.split())[:60], 'group': group,
                             'by': _sender_username(m) or str(_sender_id(m)),
                             'reached': None, 'how': None})
@@ -7167,17 +7171,17 @@ async def build_my_money(client, day, include_paused=False):
     for p in payouts:                   # pass 1: its own route's relay
         hit = claim(p, relays, MYMONEY_RELAY_MINUTES * 60, set(p['group']['asking']))
         if hit is not None:
-            p['reached'], p['how'] = hit['group'], 'relayed'
+            p['reached'], p['how'], p['booked_at'] = hit['group'], 'relayed', hit['at']
     for p in payouts:                   # pass 2: anywhere else, by the bot or by hand
         if p['reached'] is not None:
             continue
         hit = claim(p, relays, MYMONEY_RELAY_MINUTES * 60)
         if hit is not None:
-            p['reached'], p['how'] = hit['group'], 'relayed'
+            p['reached'], p['how'], p['booked_at'] = hit['group'], 'relayed', hit['at']
             continue
         hit = claim(p, by_hand, MYMONEY_HAND_HOURS * 3600)
         if hit is not None:
-            p['reached'], p['how'] = hit['group'], 'booked by hand'
+            p['reached'], p['how'], p['booked_at'] = hit['group'], 'booked by hand', hit['at']
     for p in payouts:                   # relayed, then taken back by Larry: his
         if p['how'] != 'relayed':
             continue
@@ -7195,7 +7199,8 @@ async def build_my_money(client, day, include_paused=False):
         p['group']['unrelayed'].append({
             'at': p['at'], 'amount': p['amount'], 'text': p['text'], 'by': p['by'],
             'booked_to': chat_name(p['reached']) if p['reached'] else None,
-            'how': p['how']})
+            'booked_at': p.get('booked_at'), 'tag': p['tag'], 'link': p['link'],
+            'src': p['src'], 'how': p['how']})
     for g in out['groups']:
         g['unrelayed'].sort(key=lambda u: u['at'])
         g.pop('asking', None)
@@ -8134,6 +8139,62 @@ TALLY_BOOT_DELAY = int(os.getenv('TALLY_BOOT_DELAY', '120'))
 MONEY_ON_BOOT = os.getenv('MONEY_ON_BOOT', '1') not in ('0', 'false', 'False')
 
 
+# Groups a cashout can have been booked into that are no longer on any route.
+# GAFFER VENMO asked for cashouts in MH x LARRY VENMO until 2026-12-18: a
+# GAFFER VENMO cashout went back to GAFFER VENMO only, never to PICCASO VENMO,
+# so a range report that skipped it called those cashouts Larry's.
+BOOKING_EXTRA_GROUPS = [int(x) for x in os.getenv(
+    'BOOKING_EXTRA_GROUPS', '-5100231154').split(',') if x.strip()]
+
+# Whose cashouts these are, as the user confirmed on 2026-12-20. A cashout that
+# reached none of our groups is only counted as Larry's money out when he has
+# said so; one that is neither is shown as "not confirmed", outside the net.
+# Tags compare like _same_tag. Untagged ones are SOURCE|YYYY-MM-DD|AMOUNT.
+CASHOUT_MINE = os.getenv('CASHOUT_MINE',
+    'tdoherty90|Ryan-Torre|Gabereal13|Colette-Malaterre|misty-corner|reatha-brito'
+    '|-1004298140797:2026-12-04:90')
+CASHOUT_THEIRS = os.getenv('CASHOUT_THEIRS',
+    'Johnny-hand-2|Genetta-Williams|Laura-Mingura|Jeanette-Enriquez'
+    '|Michelle-surman|thumper81|Krista-Reule'
+    '|-1004298140797:2026-12-03:300|-1004298140797:2026-12-05:414')
+
+
+def _payee_rules(raw):
+    tags, untagged = [], set()
+    for item in raw.split('|'):
+        item = item.strip()
+        if not item:
+            continue
+        parts = item.split(':')
+        if len(parts) == 3 and parts[0].lstrip('-').isdigit():
+            untagged.add((int(parts[0]), parts[1], round(float(parts[2]), 2)))
+        else:
+            tags.append(_tag_key(item))
+    return tags, untagged
+
+
+def _payee_matches(rules, tag, src, at, amount):
+    tags, untagged = rules
+    key = _tag_key(tag)
+    if key:
+        for t in tags:
+            if t and (key == t or (min(len(key), len(t)) >= 6
+                                   and (key.startswith(t) or t.startswith(key)))):
+                return True
+        return False
+    day = at.astimezone(LOCAL_TZ).strftime('%Y-%m-%d')
+    return (src, day, round(amount, 2)) in untagged
+
+
+def cashout_owner(tag, src, at, amount):
+    """'mine', 'theirs' or None (nobody has said)."""
+    if _payee_matches(_payee_rules(CASHOUT_THEIRS), tag, src, at, amount):
+        return 'theirs'
+    if _payee_matches(_payee_rules(CASHOUT_MINE), tag, src, at, amount):
+        return 'mine'
+    return None
+
+
 async def find_last_clear(client, rule_key):
     """When the crew last typed /clear in a source group, or None."""
     source = await _resolve_one(client, rule_key)
@@ -8154,6 +8215,7 @@ async def build_money_since(client, since):
     start_day = since.astimezone(LOCAL_TZ).date()
     today = datetime.now(LOCAL_TZ).date()
     days, payers, cashouts, unreadable = [], {}, [], set()
+    theirs_open, unknown, booked = [], [], []
     tot_in = tot_out = 0.0
     day = start_day
     while day <= today:
@@ -8169,11 +8231,22 @@ async def build_money_since(client, since):
                 n, v = payers.get(key, (0, 0.0))
                 payers[key] = (n + 1, v + d['amount'])
             for u in g['unrelayed']:
-                if u['at'] < since or u['booked_to']:
+                if u['at'] < since:
+                    continue
+                row = (u['at'], u['amount'], u['text'], chat_name(g['handling']),
+                       u.get('link'), u['booked_to'], u.get('booked_at'))
+                if u['booked_to']:
+                    booked.append(row)
+                    continue
+                owner = cashout_owner(u.get('tag'), u.get('src'), u['at'], u['amount'])
+                if owner == 'theirs':
+                    theirs_open.append(row)
+                    continue
+                if owner is None:
+                    unknown.append(row)
                     continue
                 d_out += u['amount']
-                cashouts.append((u['at'], u['amount'], u['text'],
-                                 chat_name(g['handling'])))
+                cashouts.append(row)
         days.append((day, d_in, d_out))
         tot_in += d_in
         tot_out += d_out
@@ -8190,10 +8263,27 @@ async def build_money_since(client, since):
         lines.append(f"  {name} ({group}): {n} = {money(v)}")
     if not payers:
         lines.append("  none")
-    lines += ["", f"📤 YOUR CASHOUTS (not booked to any group): {len(cashouts)}"]
-    for at, amount, text, group in sorted(cashouts):
-        lines.append(f"  {at.astimezone(LOCAL_TZ):%d %b %I:%M %p}  {money(amount)}  "
-                     f"{group}  {text}")
+    when = lambda at: at.astimezone(LOCAL_TZ).strftime('%d %b %I:%M %p')
+    lines += ["", f"📤 YOUR CASHOUTS (confirmed yours, booked nowhere): {len(cashouts)}"]
+    for at, amount, text, group, link, _, _ in sorted(cashouts):
+        lines.append(f"  {when(at)}  {money(amount)}  {group}  {text}")
+    if unknown:
+        lines += ["", f"❓ NOT CONFIRMED (booked nowhere, not counted): {len(unknown)} = "
+                      f"{money(sum(r[1] for r in unknown))}"]
+        for at, amount, text, group, link, _, _ in sorted(unknown):
+            lines.append(f"  {when(at)}  {money(amount)}  {group}  {text}  {link or ''}")
+    lines += ["", f"🚨 THEIRS BUT BOOKED NOWHERE (not counted): {len(theirs_open)} = "
+                  f"{money(sum(r[1] for r in theirs_open))}"]
+    for at, amount, text, group, link, _, _ in sorted(theirs_open):
+        lines.append(f"  {when(at)}  {money(amount)}  {group}  {text}  {link or ''}")
+    if not theirs_open:
+        lines.append("  none")
+    if booked:
+        lines += ["", f"✅ BOOKED ON ANOTHER ROUTE'S GROUP (theirs): {len(booked)} = "
+                      f"{money(sum(r[1] for r in booked))}"]
+        for at, amount, text, group, link, to, b_at in sorted(booked):
+            lines.append(f"  {when(at)}  {money(amount)}  {group}  {text}  → {to}"
+                         + (f" {when(b_at)}" if b_at else '') + f"  {link or ''}")
     lines += ["", f"TOTAL IN (yours): {money(tot_in)}",
               f"TOTAL OUT (yours): {money(tot_out)}",
               f"NET FOR YOU: {money(tot_in - tot_out)}"]

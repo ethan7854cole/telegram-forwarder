@@ -141,6 +141,21 @@ async def main():
           f.payer_name('You received $20.0 from Thomas Doherty 11:28 PM - 18 Dec 2026')
           == 'Thomas Doherty')
     check('case and dots do not matter', f.client_key('RYAN  t.') == 'ryan t')
+    from datetime import datetime as _dt, timezone as _tz
+    _at = lambda d: _dt.fromisoformat(d + 'T06:00:00+00:00')
+    VEN = -1004298140797
+    check('a confirmed-theirs tag is theirs',
+          f.cashout_owner('$Johnny-hand-2', VEN, _at('2026-12-05'), 50) == 'theirs')
+    check('the tag matches without its suffix',
+          f.cashout_owner('$Laura-Mingura', VEN, _at('2026-11-29'), 150) == 'theirs')
+    check('a confirmed-mine tag is mine',
+          f.cashout_owner('$tdoherty90', VEN, _at('2026-12-11'), 500) == 'mine')
+    check('an untagged cashout by its day and figure',
+          f.cashout_owner(None, VEN, _at('2026-12-04'), 90) == 'mine'
+          and f.cashout_owner(None, VEN, _at('2026-12-05'), 414) == 'theirs')
+    check('nobody said: not confirmed',
+          f.cashout_owner('$Somebody-New-1', VEN, _at('2026-12-19'), 20) is None
+          and f.cashout_owner(None, VEN, _at('2026-12-19'), 90) is None)
     check('defaults come from the environment',
           f.client_mode(pay('Ryan T.', '5')) == 'auto'
           and f.client_mode(pay('Jonathan G.', '5')) == 'ask'
