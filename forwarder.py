@@ -7988,6 +7988,13 @@ def _total_jumps(rows, deleted_ok):
     return jumps
 
 
+def _is_report_msg(text):
+    """A period report (the crew's /report, or the bot's daily REPORT) - its
+    Total In is that period's, never the running figure."""
+    first = (text or '').strip().split('\n', 1)[0].lower()
+    return 'report' in first
+
+
 async def build_tally(client, rule_key):
     """The comparison as text, or an explanation of why it could not be done."""
     target = FORWARD_RULES[rule_key][0]
@@ -8043,6 +8050,8 @@ async def build_tally(client, rule_key):
             if m and m.group(1).lower() not in CMD_ALERT_SKIP:
                 crew_cmds.append((msg.date, text.strip()[:80]))
             continue
+        if _is_report_msg(text):
+            continue                # a /report shows a period, not the running total
         total_in = parse_totals(text)[0]
         amount = parse_received_amount(text)
         if total_in is not None:
@@ -8074,6 +8083,8 @@ async def build_tally(client, rule_key):
                 neg = re.match(r'^\s*/add\s+-\s*([\d,]+(?:\.\d+)?)', text, re.I)
                 if neg:
                     typed_neg.append((msg.date, _to_float(neg.group(1))))
+            continue
+        if _is_report_msg(text):
             continue
         if parse_totals(text)[0] is not None:
             totals_seen.append(text)
