@@ -8220,6 +8220,70 @@ async def build_tally(client, rule_key):
                  - typed_net + sum(o[1] for o in orphans))
     lines += [f"  = explained {explained:+,.2f}$ of the {gap:+,.2f}$ gap; "
               f"left {gap - explained:+,.2f}$"]
+    # STEP CHECK. Walk the payments both sides show, in order, and at each one
+    # take D = source Total In - their Total In. D may only move by your ❤
+    # payments, the crew's /add in the source and what was typed on our side;
+    # take those out and what is left (R) must stay flat. Every lasting step in
+    # R is money gained or lost on one side, at that spot - the proof.
+    def rec(text):
+        return parse_received_amount(text), payer_name(text) or '?'
+    src_pay = [(d, parse_totals(t)[0], *rec(t)) for d, t, _ in sorted(src_totals)
+               if parse_received_amount(t) is not None]
+    their_pay = [(d, parse_totals(t)[0], *rec(t)) for d, t, _ in sorted(totals_dated)
+                 if parse_received_amount(t) is not None]
+    used_their, pairs = set(), []
+    j0 = 0
+    for d, sin, amt, name in src_pay:
+        for j in range(j0, len(their_pay)):
+            td, tin, tamt, tname = their_pay[j]
+            if (td - d).total_seconds() > 180:
+                break
+            if j in used_their or (d - td).total_seconds() > 180:
+                continue
+            if abs(tamt - amt) < 0.005 and client_key(tname) == client_key(name):
+                used_their.add(j)
+                pairs.append((d, sin, tin, amt, name))
+                break
+        while j0 < len(their_pay) and (d - their_pay[j0][0]).total_seconds() > 600:
+            j0 += 1
+    crew_moves = []
+    for cd, t in crew_cmds:
+        m = re.match(r'^\s*/add\s+(-?\s*[\d,]+(?:\.\d+)?)', t, re.I)
+        if m:
+            crew_moves.append((cd, _to_float(m.group(1).replace(' ', ''))))
+    typed_moves = [(hd, _to_float(v)) for hd, k, v in hand if k == '+'] + \
+                  [(td, -a) for td, a in typed_neg]
+    steps, prev = [], None
+    for d, sin, tin, amt, name in pairs:
+        r = ((sin - tin) - sum(r_[1] for r_ in mine if r_[0] <= d)
+             - sum(a for cd, a in crew_moves if cd <= d)
+             + sum(a for hd, a in typed_moves if hd <= d))
+        if prev is not None and abs(r - prev[0]) >= 0.005:
+            steps.append((prev[1], d, r - prev[0], prev[2], f"{amt:,.2f}$ {name}"))
+        prev = (r, d, f"{amt:,.2f}$ {name}")
+    # A ❤ copy shows on our side until its take-back: a step that the
+    # opposite step undoes within two days is that, not a loss.
+    lasting = list(steps)
+    changed = True
+    while changed:
+        changed = False
+        for i, st in enumerate(lasting):
+            k = next((k for k in range(i + 1, len(lasting))
+                      if abs(lasting[k][2] + st[2]) < 0.005
+                      and (lasting[k][1] - st[1]).total_seconds() <= 2 * 86400), None)
+            if k is not None:
+                del lasting[k]
+                del lasting[i]
+                changed = True
+                break
+    lines += ["", f"STEP CHECK ({len(pairs)} payments matched on both sides): "
+                  f"{len(lasting)} lasting step(s) = {sum(x[2] for x in lasting):+,.2f}$"
+                  "  (+ = their side lost it, - = their side gained it)"]
+    for a_, b_, delta, after_what, before_what in lasting:
+        lines.append(f"  {delta:+,.2f}$  between {day(a_)} ({after_what}) and "
+                     f"{day(b_)} ({before_what})")
+    if pairs:
+        lines.append(f"  start R {((pairs[0][1] - pairs[0][2]) - sum(r_[1] for r_ in mine if r_[0] <= pairs[0][0])):+,.2f}$")
     src_jumps = _total_jumps(src_totals, deleted_ok=False)
     tgt_jumps = _total_jumps(list(reversed(totals_dated)), deleted_ok=True)
     lines += ["", "UNEXPLAINED JUMPS in Total In (a message's before-figure not "
@@ -8541,7 +8605,7 @@ async def fix_cashouts(client):
 async def probe_14(client):
     """One-off, read-only: every row on both sides that could hold the last
     $14 of the GROUP 2 / CHIME PICCASO gap. Logged as [PROBE]."""
-    if os.getenv('PROBE_14', '1') in ('0', 'false', 'False'):
+    if os.getenv('PROBE_14', '0') in ('0', 'false', 'False'):
         return
     names = ('cayce p', 'shana b', 'cynthia l')
     windows = [(datetime.fromisoformat(a), datetime.fromisoformat(b)) for a, b in (
