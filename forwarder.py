@@ -8056,6 +8056,32 @@ async def build_tally(client, rule_key):
     return '\n'.join(lines)
 
 
+TALLY_ON_BOOT = os.getenv('TALLY_ON_BOOT', '1') not in ('0', 'false', 'False')
+TALLY_BOOT_DELAY = int(os.getenv('TALLY_BOOT_DELAY', '120'))
+
+
+async def boot_tally(client):
+    """After every start: every route's tally to Larry privately, and into the
+    log so it can be read without anyone typing /tally. Read-only."""
+    await asyncio.sleep(TALLY_BOOT_DELAY)
+    for rule_key in list(FORWARD_RULES):
+        if route_paused(rule_key):
+            print(f"📒 [TALLY] {chat_name(rule_key)} is out of service - skipped",
+                  flush=True)
+            continue
+        try:
+            text = await build_tally(client, rule_key)
+        except Exception as e:
+            text = f"⚠️ Tally for {chat_name(rule_key)} failed: {e}"
+        for line in text.splitlines():
+            print(f"📒 [TALLY] {line}", flush=True)
+        try:
+            for part in split_message(text):
+                await send_group(ADMIN_ID, part)
+        except Exception as e:
+            print(f"⚠️ [TALLY] DM failed: {e}", flush=True)
+
+
 @bot.message_handler(commands=['tally'])
 async def tally_command(message):
     """/tally - every route. /tally piccaso - one. Private, Ethan and Larry."""
@@ -9297,6 +9323,10 @@ async def run_userbot():
             # must not have the window it missed replayed into it.
             await recover_group_switch(client)
             await recover_clients(client)
+            if TALLY_ON_BOOT:
+                # In the background, a few minutes in: reading whole groups
+                # back must never hold up the listener or the catch-up sweep.
+                asyncio.create_task(boot_tally(client))
             # Once per process, now that which groups are out of service is
             # known. Never allowed to hold up the listener.
             try:
