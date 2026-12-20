@@ -8061,6 +8061,7 @@ async def build_tally(client, rule_key):
 
     copies, hand, totals_seen, adjustments = Counter(), [], [], []
     totals_dated, all_copies = [], []
+    adj_rows, typed_neg = [], []
     copy_rows = {}
     async for msg in client.iter_messages(dest, limit=TALLY_SCAN_LIMIT):
         if msg.date < since:
@@ -8070,6 +8071,9 @@ async def build_tally(client, rule_key):
         if BOT_ID is not None and sender_id != BOT_ID:
             if re.match(r'^\s*/(add|set)\b', text, re.I):
                 hand.append((msg.date, 'typed', text.strip()[:60]))
+                neg = re.match(r'^\s*/add\s+-\s*([\d,]+(?:\.\d+)?)', text, re.I)
+                if neg:
+                    typed_neg.append((msg.date, _to_float(neg.group(1))))
             continue
         if parse_totals(text)[0] is not None:
             totals_seen.append(text)
@@ -8089,6 +8093,7 @@ async def build_tally(client, rule_key):
         adj = _REPORT_ADJ_RE.search(text)
         if adj and adj.group(1).lower() == 'in':
             adjustments.append(abs(_to_float(adj.group(2))))
+            adj_rows.append((msg.date, abs(_to_float(adj.group(2))), msg.id))
 
     # Oldest first. Where the books start: the first movement after the /clear,
     # or later if our side only reset after it - a DROP in Total In that no
@@ -8114,6 +8119,30 @@ async def build_tally(client, rule_key):
             date, amount, name = copy_rows[sig]
             why = 'yours, still on their books' if mine_sigs[sig] else 'not in the source'
             leftover.append((date, amount, name, why))
+
+    # Every "Total In adjusted down" note, paired with what caused it: a typed
+    # /add -N, or ONE ❤ payment of the same figure from before it. A note with
+    # neither took money off that no payment explains; a ❤ payment with no
+    # note was never taken back (it was never forwarded, or is still on).
+    notes = sorted(adj_rows)
+    typed_left = sorted(typed_neg)
+    hearts = sorted(mine)
+    used_hearts, takebacks, orphans = set(), [], []
+    for nd, na, nid in notes:
+        t = next((x for x in typed_left if abs(x[1] - na) < 0.005
+                  and 0 <= (nd - x[0]).total_seconds() <= 120), None)
+        if t is not None:
+            typed_left.remove(t)
+            continue
+        h = next((i for i, r in enumerate(hearts) if i not in used_hearts
+                  and abs(r[1] - na) < 0.005
+                  and -120 <= (nd - r[0]).total_seconds() <= 7 * 86400), None)
+        if h is None:
+            orphans.append((nd, na, nid))
+        else:
+            used_hearts.add(h)
+            takebacks.append((hearts[h], nd))
+    never_back = [r for i, r in enumerate(hearts) if i not in used_hearts]
 
     src_change = (src_end or 0) - (src_start or 0)
     tgt_change = (tgt_end or 0) - (tgt_start or 0)
@@ -8161,6 +8190,36 @@ async def build_tally(client, rule_key):
     lines += [f"  {day(d)}  {k} {v}" for d, k, v in sorted(hand)] or ['  none']
     lines += [f"Total In adjusted down {len(adjustments)} time(s) = "
               f"{sum(adjustments):,.2f}$ (your ❤ retractions and any /add -N)"]
+    lines += ["", f"❤ TAKE-BACKS: {len(takebacks)} note(s) = "
+                  f"{sum(r[0][1] for r in takebacks):,.2f}$ each matched to one ❤ payment"]
+    lines += [f"⚠️ TAKE-BACK NOTES WITH NO ❤ PAYMENT BEHIND THEM: {len(orphans)} = "
+              f"{sum(o[1] for o in orphans):,.2f}$"]
+    for nd, na, nid in orphans:
+        prior = [r for r in hearts if abs(r[1] - na) < 0.005 and r[0] <= nd]
+        why = (f"  (the ❤ {na:,.2f}$ payments before it are all already taken back: "
+               + ', '.join(f"{day(r[0])} {r[2]}" for r in prior[-3:]) + ")") if prior else \
+              "  (no ❤ payment of this figure before it)"
+        lines.append(f"  {day(nd)}  -{na:,.2f}${why}")
+    if not orphans:
+        lines.append("  none")
+    lines += [f"❤ payments never taken back (never forwarded, or still on their "
+              f"books): {len(never_back)} = {sum(r[1] for r in never_back):,.2f}$"]
+    lines += [f"  {day(r[0])}  {r[1]:,.2f}$  {r[2]}" for r in never_back]
+    crew_net = sum(_to_float(m.group(1)) for _, t in crew_cmds
+                   for m in [re.match(r'^\s*/add\s+(-?\s*[\d,]+(?:\.\d+)?)', t, re.I)]
+                   if m) if crew_cmds else 0.0
+    typed_net = sum((_to_float(v) if k == '+' else 0) for _, k, v in hand) \
+        - sum(a for _, a in typed_neg)
+    lines += ["", "WHY THE NUMBERS DIFFER:",
+              f"  missing on their side       {sum(r[1] for r in missing):+,.2f}$",
+              f"  extra on their side         {-sum(r[1] for r in leftover):+,.2f}$",
+              f"  crew /add in the source     {crew_net:+,.2f}$",
+              f"  typed on their side         {-typed_net:+,.2f}$",
+              f"  take-backs with no ❤        {sum(o[1] for o in orphans):+,.2f}$"]
+    explained = (sum(r[1] for r in missing) - sum(r[1] for r in leftover) + crew_net
+                 - typed_net + sum(o[1] for o in orphans))
+    lines += [f"  = explained {explained:+,.2f}$ of the {gap:+,.2f}$ gap; "
+              f"left {gap - explained:+,.2f}$"]
     src_jumps = _total_jumps(src_totals, deleted_ok=False)
     tgt_jumps = _total_jumps(list(reversed(totals_dated)), deleted_ok=True)
     lines += ["", "UNEXPLAINED JUMPS in Total In (a message's before-figure not "
