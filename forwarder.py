@@ -7277,6 +7277,11 @@ def my_money_text(report, closed=None):
 async def send_my_money(client, day, closed=None, to=None):
     report = await build_my_money(client, day)
     text = my_money_text(report, closed)
+    if TALLY_SINCE is not None:
+        try:
+            text += "\n\n" + await build_money_since(client, TALLY_SINCE, summary=True)
+        except Exception as e:
+            text += f"\n\n⚠️ Total since the /clear could not be built: {e}"
     if to is not None:
         for part in split_message(text):
             await send_group(to, part)
@@ -8405,18 +8410,33 @@ async def find_last_clear(client, rule_key):
     return None
 
 
-async def build_money_since(client, since):
+_MONEY_DAY_CACHE = {}
+
+
+def _money_kind(handling):
+    return 'Venmo' if 'venmo' in chat_name(handling).lower() else 'Chime'
+
+
+async def build_money_since(client, since, summary=False):
     """Larry's own money from one moment to now, every route - including
-    routes out of service, since money is money. Reads only."""
+    routes out of service, since money is money. Reads only. summary=True
+    gives the short Chime / Venmo / total block for the daily report."""
     money = lambda v: f"${v:,.2f}"
     start_day = since.astimezone(LOCAL_TZ).date()
     today = datetime.now(LOCAL_TZ).date()
     days, payers, cashouts, unreadable = [], {}, [], set()
     theirs_open, unknown, booked = [], [], []
+    kinds = {'Chime': [0.0, 0.0, 0, 0], 'Venmo': [0.0, 0.0, 0, 0]}  # in, out, n_in, n_out
     tot_in = tot_out = 0.0
     day = start_day
     while day <= today:
-        report = await build_my_money(client, day, include_paused=True)
+        # Days well past are read once and kept: their figures no longer move.
+        if day in _MONEY_DAY_CACHE:
+            report = _MONEY_DAY_CACHE[day]
+        else:
+            report = await build_my_money(client, day, include_paused=True)
+            if day <= today - timedelta(days=3) and not report['unreadable']:
+                _MONEY_DAY_CACHE[day] = report
         unreadable.update(report['unreadable'])
         d_in = d_out = 0.0
         for g in report['groups']:
@@ -8424,6 +8444,9 @@ async def build_money_since(client, since):
                 if d['at'] < since:
                     continue
                 d_in += d['amount']
+                k = kinds[_money_kind(g['handling'])]
+                k[0] += d['amount']
+                k[2] += 1
                 key = (chat_name(g['handling']), d['from'])
                 n, v = payers.get(key, (0, 0.0))
                 payers[key] = (n + 1, v + d['amount'])
@@ -8446,6 +8469,9 @@ async def build_money_since(client, since):
                     unknown.append(row)
                     continue
                 d_out += u['amount']
+                k = kinds[_money_kind(g['handling'])]
+                k[1] += u['amount']
+                k[3] += 1
                 cashouts.append(row)
         days.append((day, d_in, d_out))
         tot_in += d_in
@@ -8453,6 +8479,26 @@ async def build_money_since(client, since):
         day += timedelta(days=1)
 
     stamp = since.astimezone(LOCAL_TZ).strftime('%d %b %I:%M %p')
+    if summary:
+        out = [f"📊 TOTAL SINCE THE /CLEAR ({stamp})"]
+        for name, (k_in, k_out, n_in, n_out) in kinds.items():
+            out += [f"{name}:",
+                    f"  In ❤ {n_in} = {money(k_in)}",
+                    f"  Out {n_out} = {money(k_out)}",
+                    f"  Net {money(k_in - k_out)}"]
+        out += ["TOTAL:",
+                f"  In {money(tot_in)}",
+                f"  Out {money(tot_out)}",
+                f"  Net for you {money(tot_in - tot_out)}"]
+        if unknown:
+            out += [f"❓ Not counted - tell me if these are yours: {len(unknown)} = "
+                    f"{money(sum(r[1] for r in unknown))}"]
+            out += [f"  {r[0].astimezone(LOCAL_TZ):%d %b %I:%M %p}  {money(r[1])}  "
+                    f"{r[3]}  {r[2]}" for r in sorted(unknown)]
+        if unreadable:
+            out.append("⚠️ Could not read: " + ', '.join(sorted(unreadable))
+                       + " - those figures are missing, not zero.")
+        return '\n'.join(out)
     lines = [f"💰 YOUR MONEY — since {stamp}", "",
              "BY DAY            in          out         net"]
     for day, d_in, d_out in days:
@@ -8737,6 +8783,11 @@ async def boot_tally(client):
         text = f"⚠️ Money report since the /clear failed: {e}"
     for line in text.splitlines():
         print(f"💰 [MONEY] {line}", flush=True)
+    try:
+        for line in (await build_money_since(client, since, summary=True)).splitlines():
+            print(f"💰 [MONEY-SUM] {line}", flush=True)
+    except Exception as e:
+        print(f"⚠️ [MONEY-SUM] {e}", flush=True)
     try:
         for part in split_message(text):
             await send_group(ADMIN_ID, part)
