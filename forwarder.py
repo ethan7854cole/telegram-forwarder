@@ -8334,6 +8334,7 @@ BOOKING_EXTRA_GROUPS = [int(x) for x in os.getenv(
 # Tags compare like _same_tag. Untagged ones are SOURCE|YYYY-MM-DD|AMOUNT.
 CASHOUT_MINE = os.getenv('CASHOUT_MINE',
     'tdoherty90|Ryan-Torre|Gabereal13|Colette-Malaterre|misty-corner|reatha-brito'
+    '|Zack-wambles'
     '|-1004298140797:2026-12-04:90')
 CASHOUT_THEIRS = os.getenv('CASHOUT_THEIRS',
     'Johnny-hand-2|Genetta-Williams|Laura-Mingura|Jeanette-Enriquez'
@@ -8466,8 +8467,9 @@ async def build_money_since(client, since, summary=False):
                     theirs_open.append(row)
                     continue
                 if owner is None:
+                    # Not relayed and nobody has said whose: Larry's by default
+                    # (the user, 2026-12-22) - counted, and marked as assumed.
                     unknown.append(row)
-                    continue
                 d_out += u['amount']
                 k = kinds[_money_kind(g['handling'])]
                 k[1] += u['amount']
@@ -8491,8 +8493,8 @@ async def build_money_since(client, since, summary=False):
                 f"  Out {money(tot_out)}",
                 f"  Net for you {money(tot_in - tot_out)}"]
         if unknown:
-            out += [f"❓ Not counted - tell me if these are yours: {len(unknown)} = "
-                    f"{money(sum(r[1] for r in unknown))}"]
+            out += [f"❓ Counted as yours (not relayed, not confirmed yet): "
+                    f"{len(unknown)} = {money(sum(r[1] for r in unknown))}"]
             out += [f"  {r[0].astimezone(LOCAL_TZ):%d %b %I:%M %p}  {money(r[1])}  "
                     f"{r[3]}  {r[2]}" for r in sorted(unknown)]
         if unreadable:
@@ -8514,7 +8516,7 @@ async def build_money_since(client, since, summary=False):
     for at, amount, text, group, link, _, _ in sorted(cashouts):
         lines.append(f"  {when(at)}  {money(amount)}  {group}  {text}")
     if unknown:
-        lines += ["", f"❓ NOT CONFIRMED (booked nowhere, not counted): {len(unknown)} = "
+        lines += ["", f"❓ COUNTED AS YOURS, NOT CONFIRMED YET (booked nowhere): {len(unknown)} = "
                       f"{money(sum(r[1] for r in unknown))}"]
         for at, amount, text, group, link, _, _ in sorted(unknown):
             lines.append(f"  {when(at)}  {money(amount)}  {group}  {text}  {link or ''}")
