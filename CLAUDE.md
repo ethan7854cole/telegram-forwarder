@@ -595,6 +595,24 @@ survived every fix aimed at the deploy changeover.
   7b) passed throughout — **awaiting two calls one after the other cannot
   reproduce a race**, because the first completes before the second starts.
 
+## Trying a failed send again
+
+telebot reports every network failure as "Request timeout". `send_with_retry()`
+separates the two things behind it (2026-12-24, after a cashout request was lost
+to a single `ClientConnectorError`):
+
+- **Never connected** (`never_sent()`): Telegram cannot have it. Tried again
+  after 2, 5, 10 and 20 seconds.
+- **Broke afterwards** (`maybe_sent()`): it may be in the group. **Never sent
+  again, by any route** - no plain-text fallback for a screenshot either. The
+  admin is told to check the group.
+- Work totals out INSIDE the function being retried. Another payment can move
+  the books during the wait, and an older figure would overwrite it.
+- A /out that may have landed counts as landed: the crew have paid, and leaving
+  the request open would ask them for the money again.
+- `request['settling']` marks a /out still being sent, so a repeat of it is
+  ignored rather than relayed twice.
+
 ## Relaying the screenshot
 
 The `/out` answering a request is usually written as the caption on the Cash App

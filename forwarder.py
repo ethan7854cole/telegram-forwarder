@@ -7,7 +7,10 @@ import time
 from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 
+import aiohttp
 from telebot.async_telebot import AsyncTeleBot
+from telebot.asyncio_helper import (ApiHTTPException, ApiInvalidJSONException,
+                                    ApiTelegramException, RequestTimeout)
 from telebot.types import InputFile, ReactionTypeEmoji, User
 
 from telethon import TelegramClient, events, utils
@@ -205,9 +208,81 @@ _active_client = None
 bot = AsyncTeleBot(BOT_TOKEN)
 
 
+# ---------------------------------------------------------------------------
+# Trying a failed send again
+#
+# telebot reports every network failure as "Request timeout", but there are two
+# very different things behind it. Either the connection was never opened, so
+# Telegram cannot have the message; or it broke afterwards, and Telegram may
+# have posted it without the bot hearing so. Only the first is ever tried
+# again. The user's rule, 2026-12-24: nothing may be posted twice.
+
+# Seconds to wait before each further attempt.
+SEND_RETRY_DELAYS = (2, 5, 10, 20)
+
+# The request failed before a byte of it left.
+_NEVER_CONNECTED = tuple(
+    getattr(aiohttp, name)
+    for name in ('ClientConnectorError', 'ConnectionTimeoutError')
+    if hasattr(aiohttp, name))
+
+
+def never_sent(error):
+    """True only when Telegram certainly never received the request."""
+    return (isinstance(error, RequestTimeout)
+            and isinstance(error.__cause__, _NEVER_CONNECTED))
+
+
+def maybe_sent(error):
+    """True when the post may be in the group although the send failed.
+
+    A plain refusal from Telegram (no rights, chat not found) is neither this
+    nor never_sent(): it was not posted, and trying again changes nothing."""
+    if isinstance(error, RequestTimeout):
+        return not never_sent(error)
+    if isinstance(error, ApiTelegramException):
+        return error.error_code >= 500
+    return isinstance(error, (ApiHTTPException, ApiInvalidJSONException))
+
+
+async def send_with_retry(send, what, before_retry=None):
+    """Run `send` again for as long as it certainly never reached Telegram.
+
+    `send` is called afresh each time and has to work out any TOTALS inside
+    itself: another payment can move the books during the wait, and a figure
+    worked out before it would overwrite that one.
+
+    `before_retry` runs after each wait; returning False gives up."""
+    for delay in (*SEND_RETRY_DELAYS, None):
+        try:
+            return await send()
+        except Exception as e:
+            if delay is None or not never_sent(e):
+                raise
+            print(f"🔌 [RETRY] could not connect to Telegram for {what} - "
+                  f"nothing was sent, trying again in {delay}s", flush=True)
+            await asyncio.sleep(delay)
+            if before_retry is not None and before_retry() is False:
+                raise
+
+
+def send_failure_text(error):
+    """What a failed send means for the person who has to fix it by hand."""
+    if maybe_sent(error):
+        return ("⚠️ It MAY be posted already: the connection broke before "
+                "Telegram answered. CHECK THE GROUP FIRST, and only send it by "
+                "hand if it is not there. The bot will not send it again.")
+    if never_sent(error):
+        return ("It was NOT posted: the bot could not connect to Telegram, and "
+                f"tried {len(SEND_RETRY_DELAYS) + 1} times. Send it by hand.")
+    return (f"It was NOT posted. Telegram said: {error}\n"
+            "Check the bot is still a member there and allowed to post, then "
+            "send it by hand.")
+
+
 async def notify_admin(msg):
     try:
-        await send_group(ADMIN_ID, msg)
+        await send_with_retry(lambda: send_group(ADMIN_ID, msg), 'an admin alert')
     except Exception as e:
         print(f"Notify Admin Error: {e}", flush=True)
 
@@ -1542,6 +1617,16 @@ def already_posted(handling, text, sent_at, source=None):
 _cashout_claims = {}
 
 
+CLAIM_HOLD_SECONDS = 420
+
+
+def _renew_claim(handling, fingerprint):
+    """Another attempt is starting: the claim is held from now."""
+    claims = _cashout_claims.get(handling)
+    if claims and fingerprint in claims:
+        claims[fingerprint] = datetime.now(timezone.utc)
+
+
 def _claim_cashout(handling, fingerprint, now):
     """Reserve this request text, or report that somebody already holds it.
 
@@ -1554,7 +1639,10 @@ def _claim_cashout(handling, fingerprint, now):
         # Only reachable if a send neither returned nor raised for the whole
         # window. Nothing should sit here that long; this is the safety net that
         # stops one wedged send from muting a route for good.
-        if (now - claimed).total_seconds() > CASHOUT_DEDUP_SECONDS:
+        # Never shorter than one request can take (telebot gives up at 300s),
+        # or a second copy gets in while the first is still being sent.
+        if (now - claimed).total_seconds() > max(CASHOUT_DEDUP_SECONDS,
+                                                 CLAIM_HOLD_SECONDS):
             del claims[held]
     if fingerprint in claims:
         return False
@@ -2557,17 +2645,30 @@ async def open_cashout_request(source, text, sent_at, origin_msg_id):
     # added AFTER, because those handles are the point of the message.
     body = (f"{strip_foreign_handles(correct_timestamp(text, sent_at))}"
             f"\n\n{crew_mentions(handling)}")
+
+    def before_retry():
+        # The emergency stop may have been pulled during the wait.
+        _renew_claim(handling, claim)
+        return not _cashout_stopped
+
     try:
-        sent = await send_group(handling, body)
+        sent = await send_with_retry(lambda: send_group(handling, body),
+                                     'a cashout request', before_retry)
     except Exception as e:
+        if maybe_sent(e):
+            # It may be in front of the crew, so another copy of the SAME
+            # message must not post it a second time.
+            remember_posted(handling, text, sent_at, now, source=source)
         _release_cashout(handling, claim)
         print(f"❌ [CASHOUT] could not post {chat_name(source)} request to "
               f"{chat_name(handling)}: {e}", flush=True)
         await notify_admin(
             f"🚨 A CASHOUT REQUEST from {chat_name(source)} could not be posted to "
-            f"{chat_name(handling)}:\n{e}\n\n"
-            "Nobody has been told about it. Check the bot is still a member there "
-            "and allowed to post.")
+            f"{chat_name(handling)}.\n\n"
+            f"{' '.join((text or '').split())[:200]}\n\n"
+            f"{send_failure_text(e)}\n\n"
+            "The bot is not tracking this one: when the crew have paid it, send "
+            "/out with the amount there yourself to relay and book it.")
         return
 
     if sent is None:
@@ -2796,19 +2897,31 @@ async def book_cashout_out(origin, text):
               "left alone", flush=True)
         return None
 
-    before = ledger_snapshot(origin)
-    after = (before[0], before[1] + amount)
-    try:
+    async def post():
+        # Read on every attempt - see send_with_retry().
+        before = ledger_snapshot(origin)
+        after = (before[0], before[1] + amount)
         await send_group(origin,
-                               f"📤 Out = -{amount:,.2f}$\n\n"
-                               f"📊 Group Total:\n"
-                               f"➕ Total In : {after[0]:,.2f}$\n"
-                               f"➖ Total Out: {after[1]:,.2f}$")
+                         f"📤 Out = -{amount:,.2f}$\n\n"
+                         f"📊 Group Total:\n"
+                         f"➕ Total In : {after[0]:,.2f}$\n"
+                         f"➖ Total Out: {after[1]:,.2f}$")
+        return before, after
+
+    try:
+        before, after = await send_with_retry(post, 'a cashout booking')
     except Exception as e:
         # Nothing committed - the same rule the rest of the ledger keeps: the
         # books never move ahead of what the group can actually see.
         print(f"❌ [CASHOUT] Total Out NOT moved in {chat_name(origin)}, "
               f"send failed: {e}", flush=True)
+        await notify_admin(
+            f"🚨 A cashout of {amount:,.2f}$ was NOT booked in "
+            f"{chat_name(origin)}: its Total Out line could not be posted.\n\n"
+            + ("The line MAY be showing there even so, because the connection "
+               "broke before Telegram answered. Either way the bot's own total "
+               "does not include it.\n\n" if maybe_sent(e) else f"{e}\n\n")
+            + "Check the group's totals and correct them with /set out <amount>.")
         return None
 
     ledger_commit(origin, after, f" (cashout /out {amount:,.2f})")
@@ -3337,6 +3450,21 @@ def _replied_request(queue, reply_to):
     return None
 
 
+def _repeats_settling(queue, live, reply_to, text):
+    """Is this /out the same payment as one that is still being relayed?"""
+    replied = _replied_request(queue, reply_to)
+    if replied is not None:
+        return bool(replied.get('settling'))
+    if not live:
+        return True
+    named, paid = _out_tag(text), out_amount(text)
+    if named:
+        return not any(_same_tag(r, named) for r in live)
+    if paid is None:
+        return True                     # cannot be told apart: do not guess
+    return not any(request_amount(r['text'] or '') == paid for r in live)
+
+
 def _match_request(queue, reply_to, text=None, strict=False):
     """Which open request a /out is answering.
 
@@ -3422,7 +3550,9 @@ async def _copy_album_part(handling, out_to, message_id):
     whatever is there, and anything a crew member typed could carry a name into
     a group that must never see one."""
     try:
-        await bot.copy_message(out_to, handling, message_id, caption='')
+        await send_with_retry(
+            lambda: bot.copy_message(out_to, handling, message_id, caption=''),
+            'an extra screenshot')
         print(f"🖼️ [CASHOUT] extra screenshot copied to {chat_name(out_to)}",
               flush=True)
         return True
@@ -3472,6 +3602,24 @@ async def relay_album_siblings(handling, group_id, out_to, captioned_id):
         await _copy_album_part(handling, out_to, message_id)
 
 
+async def _out_maybe_landed(out_to, relay, error):
+    """The connection broke while a /out was being sent. Counts as landed.
+
+    The crew HAVE paid, whatever the group can see. Sending it again could post
+    it twice, and leaving the request open would go on asking the crew for
+    money already sent. So it is settled and booked - the booking posts its own
+    line in the group - and a person checks the one thing that is in doubt."""
+    print(f"⚠️ [CASHOUT] /out to {chat_name(out_to)} may or may not have "
+          f"landed: {error} - not sending it again", flush=True)
+    await notify_admin(
+        f"⚠️ CHECK {chat_name(out_to)}: a /out may not be showing there.\n\n"
+        f"{relay}\n\n"
+        "The connection broke before Telegram answered, so the bot did not send "
+        "it again in case it posted twice. The cashout is being treated as paid. "
+        "If the /out or its screenshot is missing, post it by hand.")
+    return True
+
+
 async def _deliver_out(out_to, handling, text, username=None, full_name=None,
                        message_id=None, has_media=False, media_group_id=None):
     """Put the /out in front of the group that asked. True if it landed.
@@ -3489,7 +3637,10 @@ async def _deliver_out(out_to, handling, text, username=None, full_name=None,
 
     if has_media and message_id is not None:
         try:
-            await bot.copy_message(out_to, handling, message_id, caption=relay)
+            await send_with_retry(
+                lambda: bot.copy_message(out_to, handling, message_id,
+                                         caption=relay),
+                'a /out screenshot')
             print(f"🖼️ [CASHOUT] screenshot + /out copied to {chat_name(out_to)}",
                   flush=True)
             # One picture is often only part of the proof. Send the rest of the
@@ -3498,6 +3649,8 @@ async def _deliver_out(out_to, handling, text, username=None, full_name=None,
             await relay_album_siblings(handling, media_group_id, out_to, message_id)
             return True
         except Exception as e:
+            if maybe_sent(e):
+                return await _out_maybe_landed(out_to, relay, e)
             # Losing the picture is a nuisance; losing the /out strands the
             # cashout. Fall through and send the instruction on its own.
             print(f"⚠️ [CASHOUT] could not copy the screenshot to "
@@ -3505,11 +3658,19 @@ async def _deliver_out(out_to, handling, text, username=None, full_name=None,
                   flush=True)
 
     try:
-        await send_group(out_to, relay)
+        await send_with_retry(lambda: send_group(out_to, relay), 'a /out')
         return True
     except Exception as e:
+        if maybe_sent(e):
+            return await _out_maybe_landed(out_to, relay, e)
         print(f"❌ [CASHOUT] /out could not be sent to {chat_name(out_to)}: {e}",
               flush=True)
+        await notify_admin(
+            f"🚨 A /out could not be sent to {chat_name(out_to)}.\n\n{relay}\n\n"
+            f"It was NOT posted and nothing was booked: {e}\n\n"
+            "The crew have already answered this one, so do not ask them to pay "
+            "it again. Send /out with the amount there yourself, as a reply to "
+            "the request, to relay and book it.")
         return False
 
 
@@ -3607,7 +3768,9 @@ async def hold_unclear_out(handling, queue, text, message_id, username,
         try:
             await send_group(handling, cashout_out_held_text(),
                              reply_to_message_id=message_id)
-        except Exception:
+        except Exception as e:
+            if maybe_sent(e):
+                raise                   # it may be there already
             # The id may be one only the user account knows; say it unattached.
             await send_group(handling, cashout_out_held_text())
     except Exception as e:
@@ -3692,6 +3855,25 @@ async def handle_cashout_reply(handling, text, user_id, username, reply_to,
             await flag_cashout_issue(handling, target, user_id, username, full_name)
         return
 
+    # A /out already on its way for a request can sit in send_with_retry() for
+    # a while. The crew sending it again meanwhile must not relay and book it
+    # twice, nor slide onto somebody else's request.
+    if any(r.get('settling') for r in queue):
+        live = [r for r in queue if not r.get('settling')]
+        if _repeats_settling(queue, live, reply_to, text):
+            print(f"🔁 [CASHOUT] /out in {chat_name(handling)} repeats one "
+                  "already being sent - ignored", flush=True)
+            await warn_unreachable(await dm_handles(
+                CASHOUT_ADMIN_HANDLES,
+                f"🔁 A second /out in {chat_name(handling)} was ignored.\n\n"
+                f"{' '.join(text.split())[:200]}\n\n"
+                "The first one was still being sent, so this was taken as the "
+                "same payment. If it was a separate cashout, send /out for it "
+                "yourself."))
+            return
+        queue = live
+        target = _match_request(queue, reply_to, text)
+
     request = target
     if shared_handling(handling):
         request = _match_request(queue, reply_to, text, strict=True)
@@ -3752,12 +3934,20 @@ async def handle_cashout_reply(handling, text, user_id, username, reply_to,
     # /out has actually landed somewhere anyone can see it. The ORIGINAL text is
     # kept for book_cashout_out() below, so the redaction inside _deliver_out()
     # can never change the figure that reaches the ledger.
-    if not await _deliver_out(out_to, handling, text, username, full_name,
-                              message_id, has_media, media_group_id):
+    request['settling'] = True
+    try:
+        landed = await _deliver_out(out_to, handling, text, username, full_name,
+                                    message_id, has_media, media_group_id)
+    finally:
+        request.pop('settling', None)
+    if not landed:
         return
 
-    queue.remove(request)
-    if not queue:
+    # Looked up again: the queue can have changed while the /out was sent.
+    waiting = _pending_cashouts.get(handling, [])
+    if request in waiting:
+        waiting.remove(request)
+    if not waiting:
         _pending_cashouts.pop(handling, None)
 
     # Booked where the /out was posted, never anywhere else. recover_ledgers()
@@ -4532,23 +4722,31 @@ async def deliver_to_target(target, fixed, text, from_bot, source_key=None):
               "not delivering.", flush=True)
         return False
 
-    # Each target keeps its own books, so the totals shown are per target.
-    movement = ledger_preview_payment(target, text) if from_bot else None
-    body = fixed
-    if movement:
-        body = rewrite_totals(fixed, movement[1][0], movement[1][1])
-    elif target in _ledger:
-        # Human-pasted text. Show the ledger so the group never displays two
-        # different sets of numbers, but do not book an amount we cannot
-        # trust - only the notification bot moves the books.
-        body = rewrite_totals(fixed, *ledger_snapshot(target))
-    try:
+    async def post():
+        # Each target keeps its own books, so the totals shown are per target.
+        # Read on every attempt - see send_with_retry().
+        movement = ledger_preview_payment(target, text) if from_bot else None
+        body = fixed
+        if movement:
+            body = rewrite_totals(fixed, movement[1][0], movement[1][1])
+        elif target in _ledger:
+            # Human-pasted text. Show the ledger so the group never displays two
+            # different sets of numbers, but do not book an amount we cannot
+            # trust - only the notification bot moves the books.
+            body = rewrite_totals(fixed, *ledger_snapshot(target))
         # Always sent with the bot token, never from the user account.
-        sent = await send_group(target, body)
+        return movement, body, await send_group(target, body)
+
+    try:
+        movement, body, sent = await send_with_retry(post, 'a payment')
     except Exception as e:
         # Nothing committed: the ledger stays level with the last message
         # the group can actually see.
         print(f"❌ [FORWARD ERROR] Target {target}: {e}", flush=True)
+        await notify_admin(
+            f"🚨 A PAYMENT could not be posted to {chat_name(target)}, and was "
+            f"not added to its totals.\n\n{' '.join(text.split())[:200]}\n\n"
+            f"{send_failure_text(e)}")
         return False
 
     if movement:
