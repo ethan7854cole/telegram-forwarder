@@ -8616,19 +8616,22 @@ def _money_kind(handling):
     return 'Venmo' if 'venmo' in chat_name(handling).lower() else 'Chime'
 
 
-async def build_money_since(client, since, summary=False):
+async def build_money_since(client, since, summary=False, until=None):
     """Larry's own money from one moment to now, every route - including
     routes out of service, since money is money. Reads only. summary=True
-    gives the short Chime / Venmo / total block for the daily report."""
+    gives the short Chime / Venmo / total block for the daily report. until,
+    {source group: moment}, closes the period: nothing at or after it counts."""
+    over = lambda group, at: bool(until) and group in until and at >= until[group]
     money = lambda v: f"${v:,.2f}"
     start_day = since.astimezone(LOCAL_TZ).date()
     today = datetime.now(LOCAL_TZ).date()
+    last_day = (max(until.values()).astimezone(LOCAL_TZ).date() if until else today)
     days, payers, cashouts, unreadable = [], {}, [], set()
     theirs_open, unknown, booked = [], [], []
     kinds = {'Chime': [0.0, 0.0, 0, 0], 'Venmo': [0.0, 0.0, 0, 0]}  # in, out, n_in, n_out
     tot_in = tot_out = 0.0
     day = start_day
-    while day <= today:
+    while day <= last_day:
         # Days well past are read once and kept: their figures no longer move.
         if day in _MONEY_DAY_CACHE:
             report = _MONEY_DAY_CACHE[day]
@@ -8640,7 +8643,7 @@ async def build_money_since(client, since, summary=False):
         d_in = d_out = 0.0
         for g in report['groups']:
             for d in g['deposits']:
-                if d['at'] < since:
+                if d['at'] < since or over(g['handling'], d['at']):
                     continue
                 d_in += d['amount']
                 k = kinds[_money_kind(g['handling'])]
@@ -8650,7 +8653,7 @@ async def build_money_since(client, since, summary=False):
                 n, v = payers.get(key, (0, 0.0))
                 payers[key] = (n + 1, v + d['amount'])
             for u in g['unrelayed']:
-                if u['at'] < since:
+                if u['at'] < since or over(g['handling'], u['at']):
                     continue
                 row = (u['at'], u['amount'], u['text'], chat_name(g['handling']),
                        u.get('link'), u['booked_to'], u.get('booked_at'))
@@ -8679,6 +8682,8 @@ async def build_money_since(client, since, summary=False):
         day += timedelta(days=1)
 
     stamp = since.astimezone(LOCAL_TZ).strftime('%d %b %I:%M %p')
+    if until:
+        stamp += f" to {max(until.values()).astimezone(LOCAL_TZ):%d %b %I:%M %p}"
     if summary:
         out = [f"📊 TOTAL SINCE THE /CLEAR ({stamp})"]
         for name, (k_in, k_out, n_in, n_out) in kinds.items():
@@ -8944,6 +8949,173 @@ async def probe_14(client):
             print(f"🔎 [PROBE] {chat_name(group)} failed: {e}", flush=True)
 
 
+# Payments the user has said are his, hearted once: (source, message id, name,
+# amount). For payments that were NEVER forwarded - the ❤ only makes the money
+# reports count them, and no group's books are touched.
+CONFIRMED_HEARTS = [(-1002335630148, 24763, 'Cindy G', 5.0)]    # 17 Dec 10:45 PM
+
+
+async def heart_confirmed(client):
+    """Place each CONFIRMED_HEARTS ❤ that is not there yet. Safe on every boot:
+    the message is read first, and must carry exactly that name and amount."""
+    log = lambda m: print(f"❤️ [CONFIRMED] {m}", flush=True)
+    for chat_id, message_id, name, amount in CONFIRMED_HEARTS:
+        what = f"{amount:,.2f} from {name} ({chat_name(chat_id)} #{message_id})"
+        try:
+            entity = await _resolve_one(client, chat_id)
+            found = await client.get_messages(entity, ids=[message_id])
+            msg = found[0] if found else None
+            text = getattr(msg, 'raw_text', None) or ''
+            if (client_key(payer_name(text)) != client_key(name)
+                    or parse_received_amount(text) != amount):
+                log(f"{what}: the message does not match - NOT hearted: "
+                    f"{_short(text)!r}")
+                continue
+            if _larry_reacted(msg):
+                log(f"{what}: already hearted - nothing to do")
+                continue
+            # Noted first, so the ❤ coming back is not read as a retraction.
+            note_bot_hearted(resolve_rule_key(chat_id) or chat_id, message_id)
+            done = await heart_as_larry(chat_id, message_id)
+            log(f"{what}: {'hearted' if done else 'the heart could NOT be placed'}")
+        except Exception as e:
+            log(f"{what}: failed: {e}")
+
+
+async def log_missed_clients(client):
+    """Read-only: payments since TALLY_SINCE from a remembered client that carry
+    no ❤, with whether our side has a copy. Logged as [MISSED]; changes nothing."""
+    log = lambda m: print(f"🔍 [MISSED] {m}", flush=True)
+    if TALLY_SINCE is None:
+        return
+    for rule_key, targets in list(FORWARD_RULES.items()):
+        try:
+            source = await _resolve_one(client, rule_key)
+            missed, seen, hearted = [], 0, 0
+            async for msg in client.iter_messages(source, limit=TALLY_SCAN_LIMIT):
+                if msg.date < TALLY_SINCE:
+                    break
+                text = msg.raw_text or ''
+                entry = _clients.get(client_key(payer_name(text)))
+                if entry is None or parse_received_amount(text) is None:
+                    continue
+                sender = await msg.get_sender()
+                if not getattr(sender, 'bot', False) or _is_report_msg(text):
+                    continue
+                seen += 1
+                if _larry_reacted(msg):
+                    hearted += 1
+                else:
+                    missed.append((msg, entry))
+            copies = {}
+            for target in targets if missed else []:
+                dest = await _resolve_one(client, target)
+                async for msg in client.iter_messages(dest, limit=TALLY_SCAN_LIMIT):
+                    if msg.date < TALLY_SINCE:
+                        break
+                    if parse_received_amount(msg.raw_text or '') is not None:
+                        copies.setdefault(_catchup_signature(msg.raw_text), []).append(
+                            (msg.date, target))
+            log(f"{chat_name(rule_key)}: {seen} from remembered clients, "
+                f"{hearted} hearted, {len(missed)} not")
+            for msg, (name, mode) in reversed(missed):
+                text = msg.raw_text
+                there = sorted({chat_name(t) for d, t in
+                                copies.get(_catchup_signature(text), [])
+                                if timedelta(minutes=-2) <= d - msg.date
+                                <= timedelta(days=1)})
+                log(f"  {msg.date.astimezone(LOCAL_TZ):%d %b %I:%M %p}  "
+                    f"{parse_received_amount(text):,.2f}$  {name} [{mode}]  "
+                    f"{'booked in ' + ', '.join(there) if there else 'no copy on our side'}"
+                    f"  {_message_link(rule_key, msg.id) or ''}")
+        except Exception as e:
+            log(f"{chat_name(rule_key)} failed: {e}")
+
+
+# The one finished loop: from the crew's /clear of 28 Nov 11:39 PM (TALLY_SINCE)
+# to their next one, on 29 Dec 2026. The user asked for it on record (30 Dec).
+CYCLE_END_DAY = datetime.fromisoformat('2026-12-29T00:00:00+00:00')
+CYCLE_RECORD = os.getenv('CYCLE_RECORD', '1') not in ('0', 'false', 'False')
+
+
+async def find_cycle_ends(client):
+    """{source group: when the crew's 29 Dec /clear was typed there}."""
+    ends = {}
+    for rule_key in FORWARD_RULES:
+        source = await _resolve_one(client, rule_key)
+        async for msg in client.iter_messages(source, limit=TALLY_SCAN_LIMIT):
+            if msg.date < CYCLE_END_DAY:
+                break
+            if (msg.date < CYCLE_END_DAY + timedelta(days=1)
+                    and _CLEAR_RE.match(msg.raw_text or '')):
+                sender = await msg.get_sender()
+                if not getattr(sender, 'bot', False):
+                    ends[rule_key] = msg.date       # the day's first wins
+    return ends
+
+
+async def log_cycle(client):
+    """Read-only: the finished loop's record, logged as [CYCLE] - each group's
+    own running totals at the end of every day, then Larry's own money."""
+    if not CYCLE_RECORD or TALLY_SINCE is None:
+        return
+    log = lambda m: print(f"📘 [CYCLE] {m}", flush=True)
+    when = lambda d: d.astimezone(LOCAL_TZ).strftime('%d %b %I:%M:%S %p')
+    try:
+        ends = await find_cycle_ends(client)
+        if set(ends) != set(FORWARD_RULES):
+            log("no 29 Dec /clear in: " + ', '.join(
+                chat_name(k) for k in FORWARD_RULES if k not in ends))
+        if not ends:
+            return
+        groups = []
+        for rule_key, end in ends.items():
+            groups.append((rule_key, 'crew', end))
+            groups += [(t, 'ours', end) for t in FORWARD_RULES[rule_key]]
+        groups += [(g, 'ours', max(ends.values())) for g in BOOKING_EXTRA_GROUPS]
+        for chat_id, side, end in groups:
+            try:
+                entity = await _resolve_one(client, chat_id)
+                before, by_day, got, n = None, {}, 0.0, 0
+                async for msg in client.iter_messages(entity, limit=TALLY_SCAN_LIMIT):
+                    if msg.date >= end:
+                        continue
+                    text = msg.raw_text or ''
+                    totals = parse_totals(text)
+                    if None in totals or _is_report_msg(text):
+                        if msg.date < TALLY_SINCE - timedelta(days=2):
+                            break
+                        continue
+                    if msg.date < TALLY_SINCE:
+                        before = (msg.date, totals)
+                        break
+                    # Newest first, so the first one met is that day's last.
+                    by_day.setdefault(msg.date.astimezone(LOCAL_TZ).date(),
+                                      (msg.date, totals))
+                    amount = parse_received_amount(text)
+                    if amount is not None:
+                        got, n = got + amount, n + 1
+                name = f"{chat_name(chat_id)} ({side})"
+                log(f"{name}: to {when(end)}; {n} payments = {got:,.2f}")
+                if before:
+                    log(f"{name}: BEFORE {when(before[0])} in={before[1][0]:.2f} "
+                        f"out={before[1][1]:.2f}")
+                for day in sorted(by_day):
+                    at, (t_in, t_out) = by_day[day]
+                    log(f"{name}: DAY {day:%Y-%m-%d} in={t_in:.2f} out={t_out:.2f} "
+                        f"last {when(at)}")
+            except Exception as e:
+                log(f"{chat_name(chat_id)} failed: {e}")
+        for summary in (False, True):
+            text = await build_money_since(client, TALLY_SINCE, summary=summary,
+                                           until=ends)
+            for line in text.splitlines():
+                log(f"MINE {line}")
+        log("done")
+    except Exception as e:
+        log(f"failed: {e}")
+
+
 async def boot_tally(client):
     """After every start: every route's tally to Larry privately, and into the
     log so it can be read without anyone typing /tally. Read-only."""
@@ -8951,6 +9123,9 @@ async def boot_tally(client):
     await fix_cashouts(client)
     await book_correction(client)
     await probe_14(client)
+    await heart_confirmed(client)
+    await log_missed_clients(client)
+    await log_cycle(client)
     for rule_key in list(FORWARD_RULES):
         # Paused routes too: the money that went through them before the pause
         # still has to tally, and reading changes nothing.
@@ -8970,11 +9145,13 @@ async def boot_tally(client):
     if not MONEY_ON_BOOT:
         return
     try:
-        since = None
+        # The fixed start first, like the tally and the nightly report: a later
+        # /clear by the crew (29 Dec 2026) must not shorten this report.
+        since = TALLY_SINCE
         for rule_key in FORWARD_RULES:
-            since = await find_last_clear(client, rule_key)
             if since:
                 break
+            since = await find_last_clear(client, rule_key)
         if since is None:
             print("💰 [MONEY] no /clear found - no since-report", flush=True)
             return

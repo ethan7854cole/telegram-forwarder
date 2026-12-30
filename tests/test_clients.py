@@ -348,6 +348,95 @@ async def main():
     report = await f.build_tally(Client({MHLARRY: source, PICCASO: target}), MHLARRY)
     check('with it booked, the tally matches', 'MATCHES' in report, report)
 
+    # -- a payment the user confirmed: hearted once, nothing else ------------
+    REV, GAFFER = -1002335630148, -5580596463
+    at = lambda d: datetime.fromisoformat(d + '+00:00')
+    cindy = lambda **k: Msg(24763, pay('Cindy G.', '5.0'), at('2026-12-17T17:00:00'),
+                            us, **k)
+    reset(Client({REV: [cindy()]}))
+    before_books = dict(f._ledger)
+    await f.heart_confirmed(f._active_client)
+    check('the confirmed payment is hearted', reactions == [(REV, 24763)], str(reactions))
+    check('nothing posted, no books moved', not sent and not dms and not deleted
+          and dict(f._ledger) == before_books, str(sent + dms))
+    check('its own heart is not a retraction',
+          await f.retract_payment(REV, 24763, LARRY) is False and not sent)
+    reset(Client({REV: [cindy(reacted=True)]}))
+    await f.heart_confirmed(f._active_client)
+    check('already hearted: left alone', not reactions, str(reactions))
+    for other in (pay('Cindy G.', '50.0'), pay('Amanda F.', '5.0'), 'hello'):
+        reset(Client({REV: [Msg(24763, other, NOW, us)]}))
+        await f.heart_confirmed(f._active_client)
+        check('a message that does not match is never hearted', not reactions, other)
+
+    # -- the missed list and the finished loop: read-only --------------------
+    import contextlib, io
+    async def logged(job, client):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await job(client)
+        return out.getvalue()
+    crew = Who(555, bot=False)
+    hist = {
+        REV: [Msg(9, pay('Ryan T.', '7.0', 7), at('2026-12-29T09:00:00'), us),
+              Msg(8, '/clear', at('2026-12-29T04:39:04'), crew),
+              Msg(7, pay('Ryan T.', '5.0', 45), at('2026-12-10T06:00:00'), us, reacted=True),
+              Msg(6, pay('Jonathan G.', '15.0', 40), at('2026-12-05T06:00:00'), us),
+              Msg(5, pay('Amanda M.', '25.0', 25), at('2026-12-04T06:00:00'), us),
+              Msg(4, '/clear', at('2026-11-28T17:54:00'), crew),
+              Msg(3, pay('Ryan T.', '99.0', 900), at('2026-11-27T06:00:00'), us)],
+        GAFFER: [Msg(6, pay('Jonathan G.', '15.0', 40), at('2026-12-05T06:00:05'), us),
+                 Msg(5, pay('Amanda M.', '25.0', 25), at('2026-12-04T06:00:05'), us)]}
+    kept_since, f.TALLY_SINCE = f.TALLY_SINCE, at('2026-11-28T17:54:00')
+    client = Client(hist)
+    reset(client)
+    out = await logged(f.log_missed_clients, client)
+    check('the unhearted client is listed with where it is booked',
+          any('Jonathan G' in l and 'booked in' in l for l in out.splitlines()), out)
+    check('one with no copy says so', any('7.00$' in l and 'no copy' in l
+                                         for l in out.splitlines()), out)
+    check('hearted, strangers and the old loop are not listed',
+          'Amanda' not in out and '99.00' not in out and ' 5.00$' not in out, out)
+    kept = f.build_my_money
+    async def fake_day(client, day, include_paused=False):
+        rows = [dict(at=m.date, amount=f.parse_received_amount(m.raw_text), **{'from': 'Ryan T'})
+                for m in hist[REV] if f._larry_reacted(m) or m.id == 9]
+        rows = [r for r in rows if r['at'].astimezone(f.LOCAL_TZ).date() == day]
+        return {'groups': [{'handling': REV, 'deposits': rows, 'unrelayed': []}],
+                'unreadable': []}
+    f.build_my_money = fake_day
+    f._MONEY_DAY_CACHE.clear()
+    out = await logged(f.log_cycle, client)
+    f.build_my_money = kept
+    f._MONEY_DAY_CACHE.clear()
+    check('the loop ends at the crew /clear', 'in=45.00' in out and 'in=7.00' not in out, out)
+    check('what came after the /clear is not in my money',
+          'TOTAL IN (yours): $5.00' in out, out)
+    check('the loop is labelled with both ends', '28 Nov 11:39 PM to 29 Dec' in out, out)
+    check('reading changes nothing', not sent and not dms and not reactions and not deleted)
+
+    # -- the restart report keeps its fixed start ----------------------------
+    seen = []
+    async def fake_since(client, since, summary=False, until=None):
+        seen.append(since)
+        return 'x'
+    async def quiet(*a, **k):
+        return 'x'
+    names = ('build_money_since', 'build_tally', 'fix_cashouts', 'book_correction',
+             'probe_14', 'heart_confirmed', 'log_missed_clients', 'log_cycle')
+    old = {n: getattr(f, n) for n in names}
+    for n in names[1:]:
+        setattr(f, n, quiet)
+    f.build_money_since, delay, f.TALLY_BOOT_DELAY = fake_since, f.TALLY_BOOT_DELAY, 0
+    reset(client)
+    await f.boot_tally(client)
+    for n, v in old.items():
+        setattr(f, n, v)
+    f.TALLY_BOOT_DELAY = delay
+    check('a later /clear does not move the restart report',
+          seen and all(x == f.TALLY_SINCE for x in seen), str(seen))
+    f.TALLY_SINCE = kept_since
+
     print()
     print('ALL PASSED' if not failures else f'{len(failures)} FAILED')
     sys.exit(1 if failures else 0)

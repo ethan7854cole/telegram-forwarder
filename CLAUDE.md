@@ -1520,6 +1520,14 @@ should equal Larry's ❤ payments. It lists payments missing on our side, extra
 copies, and what was typed by hand. If our side reset after the `/clear`, the
 reset is detected as an unexplained drop in Total In.
 
+**At boot, read-only except one ❤ (2026-12-30).** `heart_confirmed()` places
+Larry's ❤ on payments he confirmed as his (`CONFIRMED_HEARTS`) that were never
+forwarded, after checking name and amount. `log_missed_clients()` logs
+`[MISSED]`: remembered clients' payments with no ❤. `log_cycle()` logs
+`[CYCLE]`: the record of the finished loop, 28 Nov 11:39 PM to the crew's
+29 Dec `/clear` (`CYCLE_RECORD=0` turns it off). The restart money report
+counts from `TALLY_SINCE`, not from the crew's latest `/clear`.
+
 ## Gotchas
 
 - **"Ethan" and "Larry" are two accounts belonging to the SAME person.**
