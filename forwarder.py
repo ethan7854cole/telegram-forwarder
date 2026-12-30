@@ -8864,61 +8864,86 @@ async def fix_cashouts(client):
         log(f"Krista booking failed, nothing booked: {e}")
 
 
-# The +18.97$ correction approved on 2026-12-20 was booked that day, then AGAIN
-# by the restart of 30 Dec 3:35 PM: its "already booked?" check read only the
-# newest 300 messages, and the first booking had scrolled past them. That code
-# is gone. This takes the second one back off, once (the user, 2026-12-30).
-DOUBLE_GROUP, DOUBLE_AMOUNT, DOUBLE_TEXT = -5350880041, 18.97, 'Net +18.97$'
-DOUBLE_SINCE = datetime.fromisoformat('2026-12-30T09:00:00+00:00')
+# One cashout Piccaso asked for while the cashout flow was stopped: the crew paid
+# it on 29 Dec 8:25 AM and it was never booked. The user said to book it
+# (2026-12-30). Once: any 70.00$ Out line since the request means it is done, the
+# read goes ALL the way back to the request, and after a day this never runs.
+LATE_OUT_GROUP, LATE_OUT_AMOUNT, LATE_OUT_TAG = -5350880041, 70.0, '$Kimberly-Armes'
+LATE_OUT_ASKED = datetime.fromisoformat('2026-12-29T01:39:00+00:00')
+LATE_OUT_UNTIL = datetime.fromisoformat('2026-12-31T11:00:00+00:00')
 
 
-async def undo_double_correction(client):
-    """Post the take-back, commit it, delete the duplicate - in that order.
-
-    Reads ALL the way back to DOUBLE_SINCE, never a fixed number of messages,
-    and does nothing once the take-back is there. Nothing is done either if the
-    read stops short of DOUBLE_SINCE."""
-    log = lambda m: print(f"🧾 [UNDO-DOUBLE] {m}", flush=True)
+async def book_late_out(client, now=None):
+    log = lambda m: print(f"🧾 [LATE-OUT] {m}", flush=True)
+    if (now or datetime.now(timezone.utc)) >= LATE_OUT_UNTIL:
+        return
     try:
-        entity = await _resolve_one(client, DOUBLE_GROUP)
-        double, taken_back, latest, reached = None, False, None, False
+        entity = await _resolve_one(client, LATE_OUT_GROUP)
+        latest, reached = None, False
         async for msg in client.iter_messages(entity, limit=None):
-            if msg.date < DOUBLE_SINCE:
+            if msg.date < LATE_OUT_ASKED:
                 reached = True
                 break
             if getattr(msg, 'sender_id', None) != BOT_ID:
                 continue
             text = msg.raw_text or ''
-            if DOUBLE_TEXT in text:
-                double = msg
-            if f"Total In adjusted by -{DOUBLE_AMOUNT:,.2f}$" in text:
-                taken_back = True
+            if f"Out = -{LATE_OUT_AMOUNT:,.2f}$" in text:
+                log("already booked - nothing to do")
+                return
             if latest is None and None not in parse_totals(text):
                 latest = tuple(round(v, 2) for v in parse_totals(text))
         if not reached:
             log("could not read far enough back - nothing done")
             return
-        if double is None and not taken_back:
-            log("no duplicate there - nothing to do")
+        before = ledger_snapshot(LATE_OUT_GROUP)
+        if latest != (round(before[0], 2), round(before[1], 2)):
+            log(f"NOT done - ledger {before} does not match the last totals {latest}")
             return
-        if not taken_back:
-            before = ledger_snapshot(DOUBLE_GROUP)
-            if latest != (round(before[0], 2), round(before[1], 2)):
-                log(f"NOT done - ledger {before} does not match the group's last "
-                    f"totals {latest}")
-                return
-            after = (before[0] - DOUBLE_AMOUNT, before[1])
-            if not await send_group(DOUBLE_GROUP, retract_text(DOUBLE_AMOUNT, after)):
-                log("NOT posted - books unchanged")
-                return
-            ledger_commit(DOUBLE_GROUP, after, " (double correction taken back)")
-            log(f"Total In {before[0]:,.2f} -> {after[0]:,.2f}")
-        if double is not None:
-            # As Larry: in a basic group this id is his numbering, not the bot's.
-            await client.delete_messages(entity, [double.id], revoke=True)
-            log("duplicate post deleted")
+        after = (before[0], before[1] + LATE_OUT_AMOUNT)
+        if not await send_group(LATE_OUT_GROUP, _ledger_line(LATE_OUT_AMOUNT, after)
+                                + f"\n\n{LATE_OUT_TAG}"):
+            log("NOT posted - books unchanged")
+            return
+        ledger_commit(LATE_OUT_GROUP, after, " (late cashout booked)")
+        log(f"Total Out {before[1]:,.2f} -> {after[1]:,.2f}")
     except Exception as e:
         log(f"failed: {e}")
+
+
+# Read-only: the days on which the two ends' Total Out moved by different sums,
+# logged as [OUT-DAY] so each gap can be traced to a cashout. (2026-12-30)
+OUT_DAYS = [(-1002335630148, -5580596463, '2026-12-02', '20'),
+            (-1002335630148, -5580596463, '2026-12-07', '130'),
+            (-1003894781195, -5350880041, '2026-12-05', '60')]
+
+
+async def log_out_days(client):
+    log = lambda m: print(f"🔎 [OUT-DAY] {m}", flush=True)
+    for source, target, day, figure in OUT_DAYS:
+        start = datetime.fromisoformat(day).replace(tzinfo=LOCAL_TZ)
+        end = start + timedelta(days=1)
+        for group in (source, target):
+            try:
+                entity = await _resolve_one(client, group)
+                rows = []
+                async for msg in client.iter_messages(
+                        entity, offset_date=end, limit=TALLY_SCAN_LIMIT):
+                    if msg.date < start:
+                        break
+                    text = ' '.join((msg.raw_text or '').split())
+                    if not (re.search(r'/out|Out = -|Total Out adjusted', text, re.I)
+                            or (parse_received_amount(text) is None
+                                and re.search(rf'(?<![\d.,]){figure}(?![\d,])', text))):
+                        continue
+                    who = 'bot' if getattr(msg, 'sender_id', None) == BOT_ID else 'other'
+                    rows.append(f"{msg.date.astimezone(LOCAL_TZ):%d %b %I:%M:%S %p} "
+                                f"{who} out={parse_totals(msg.raw_text or '')[1]} "
+                                f"{text[:110]}")
+                log(f"== {chat_name(group)} {day}: {len(rows)} rows")
+                for row in reversed(rows):
+                    log(row)
+            except Exception as e:
+                log(f"{chat_name(group)} {day} failed: {e}")
 
 
 async def probe_14(client):
@@ -9128,7 +9153,8 @@ async def boot_tally(client):
     log so it can be read without anyone typing /tally. Read-only."""
     await asyncio.sleep(TALLY_BOOT_DELAY)
     await fix_cashouts(client)
-    await undo_double_correction(client)
+    await book_late_out(client)
+    await log_out_days(client)
     await probe_14(client)
     await heart_confirmed(client)
     await log_missed_clients(client)
