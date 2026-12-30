@@ -8864,54 +8864,61 @@ async def fix_cashouts(client):
         log(f"Krista booking failed, nothing booked: {e}")
 
 
-CORRECTION_GROUP, CORRECTION_AMOUNT = -5350880041, 18.97
-CORRECTION_NOTE = ("Correction: 3 payments that came in were never booked here "
-                   "(3.38$ on 05 Dec, 9.50$ on 06 Dec, 20.00$ on 16 Dec) plus a "
-                   "0.09$ correction, less 14.00$ counted twice. Net +18.97$.")
+# The +18.97$ correction approved on 2026-12-20 was booked that day, then AGAIN
+# by the restart of 30 Dec 3:35 PM: its "already booked?" check read only the
+# newest 300 messages, and the first booking had scrolled past them. That code
+# is gone. This takes the second one back off, once (the user, 2026-12-30).
+DOUBLE_GROUP, DOUBLE_AMOUNT, DOUBLE_TEXT = -5350880041, 18.97, 'Net +18.97$'
+DOUBLE_SINCE = datetime.fromisoformat('2026-12-30T09:00:00+00:00')
 
 
-async def book_correction(client):
-    """One-off, approved 2026-12-20: +18.97$ into CHIME PICCASO's Total In,
-    booked through the ledger in the shape /add posts. Once only."""
-    if os.getenv('BOOK_CORRECTION', '1') in ('0', 'false', 'False'):
-        return
-    log = lambda m: print(f"🧾 [CORRECTION] {m}", flush=True)
+async def undo_double_correction(client):
+    """Post the take-back, commit it, delete the duplicate - in that order.
+
+    Reads ALL the way back to DOUBLE_SINCE, never a fixed number of messages,
+    and does nothing once the take-back is there. Nothing is done either if the
+    read stops short of DOUBLE_SINCE."""
+    log = lambda m: print(f"🧾 [UNDO-DOUBLE] {m}", flush=True)
     try:
-        ent = await _resolve_one(client, CORRECTION_GROUP)
-        latest = None
-        async for msg in client.iter_messages(ent, limit=300):
-            text = msg.raw_text or ''
+        entity = await _resolve_one(client, DOUBLE_GROUP)
+        double, taken_back, latest, reached = None, False, None, False
+        async for msg in client.iter_messages(entity, limit=None):
+            if msg.date < DOUBLE_SINCE:
+                reached = True
+                break
             if getattr(msg, 'sender_id', None) != BOT_ID:
                 continue
-            if msg.date >= FIX_SINCE and 'Net +18.97$' in text:
-                log("already booked - nothing to do")
+            text = msg.raw_text or ''
+            if DOUBLE_TEXT in text:
+                double = msg
+            if f"Total In adjusted by -{DOUBLE_AMOUNT:,.2f}$" in text:
+                taken_back = True
+            if latest is None and None not in parse_totals(text):
+                latest = tuple(round(v, 2) for v in parse_totals(text))
+        if not reached:
+            log("could not read far enough back - nothing done")
+            return
+        if double is None and not taken_back:
+            log("no duplicate there - nothing to do")
+            return
+        if not taken_back:
+            before = ledger_snapshot(DOUBLE_GROUP)
+            if latest != (round(before[0], 2), round(before[1], 2)):
+                log(f"NOT done - ledger {before} does not match the group's last "
+                    f"totals {latest}")
                 return
-            if latest is None:
-                ti, to = parse_totals(text)
-                if ti is not None and to is not None:
-                    latest = (round(ti, 2), round(to, 2))
-        before = ledger_snapshot(CORRECTION_GROUP)
-        if latest is None or latest != (round(before[0], 2), round(before[1], 2)):
-            log(f"NOT booking - ledger {before} does not match the group's last "
-                f"totals {latest}")
-            await notify_admin("🧾 +18.97$ correction NOT booked: the ledger and "
-                               "the group's last totals differ. Nothing posted.")
-            return
-        after = (before[0] + CORRECTION_AMOUNT, before[1])
-        text = (f"💰 Deposit = +{CORRECTION_AMOUNT:,.2f}$\n\n📊 Group Total:\n"
-                f"➕ Total In : {after[0]:,.2f}$\n➖ Total Out: {after[1]:,.2f}$\n\n"
-                + CORRECTION_NOTE)
-        sent = await send_group(CORRECTION_GROUP, text)
-        if not sent:
-            log("NOT posted (group paused or send refused) - books unchanged")
-            return
-        ledger_commit(CORRECTION_GROUP, after, " (correction +18.97)")
-        log(f"BOOKED +{CORRECTION_AMOUNT:,.2f}$ in {chat_name(CORRECTION_GROUP)}: "
-            f"Total In {before[0]:,.2f} -> {after[0]:,.2f}")
-        await notify_admin(f"🧾 Booked +18.97$ in {chat_name(CORRECTION_GROUP)}: "
-                           f"Total In {before[0]:,.2f}$ → {after[0]:,.2f}$")
+            after = (before[0] - DOUBLE_AMOUNT, before[1])
+            if not await send_group(DOUBLE_GROUP, retract_text(DOUBLE_AMOUNT, after)):
+                log("NOT posted - books unchanged")
+                return
+            ledger_commit(DOUBLE_GROUP, after, " (double correction taken back)")
+            log(f"Total In {before[0]:,.2f} -> {after[0]:,.2f}")
+        if double is not None:
+            # As Larry: in a basic group this id is his numbering, not the bot's.
+            await client.delete_messages(entity, [double.id], revoke=True)
+            log("duplicate post deleted")
     except Exception as e:
-        log(f"failed, nothing booked: {e}")
+        log(f"failed: {e}")
 
 
 async def probe_14(client):
@@ -9121,7 +9128,7 @@ async def boot_tally(client):
     log so it can be read without anyone typing /tally. Read-only."""
     await asyncio.sleep(TALLY_BOOT_DELAY)
     await fix_cashouts(client)
-    await book_correction(client)
+    await undo_double_correction(client)
     await probe_14(client)
     await heart_confirmed(client)
     await log_missed_clients(client)

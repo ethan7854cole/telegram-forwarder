@@ -415,6 +415,40 @@ async def main():
     check('the loop is labelled with both ends', '28 Nov 11:39 PM to 29 Dec' in out, out)
     check('reading changes nothing', not sent and not dms and not reactions and not deleted)
 
+    # -- the double correction: taken back once, however busy the group -------
+    note = lambda ti: (f"💰 Deposit = +18.97$\n\n➕ Total In : {ti:,.2f}$\n"
+                       "➖ Total Out: 0.00$\n\nNet +18.97$.")
+    old_note = Msg(1, note(500), at('2026-12-20T09:13:00'), us)
+    dup = Msg(50, note(1000), at('2026-12-30T09:50:00'), us)
+    late = [Msg(1000 - i, pay('Amanda M.', '1.0', 1400 - i), at('2026-12-30T10:00:00'), us)
+            for i in range(400)]
+    class Deleting(Client):
+        def iter_messages(self, entity, limit=None, search=None):
+            return Client.iter_messages(self, entity, limit)
+        async def delete_messages(self, entity, ids, revoke=True):
+            deleted.append((entity.id, ids[0]))
+    async def run(msgs, book):
+        client = Deleting({PICCASO: msgs})
+        reset(client)
+        f.ledger_commit(PICCASO, (book, 0.0))
+        await f.undo_double_correction(client)
+        return f.ledger_snapshot(PICCASO)[0]
+    now = await run(late + [dup, old_note], 1400.0)
+    check('the double is taken off once, past 300 messages', round(now, 2) == 1381.03, str(now))
+    check('posted with both totals, then only the duplicate deleted',
+          len(sent) == 1 and '1,381.03$' in sent[0][1] and deleted == [(PICCASO, 50)],
+          str(sent) + str(deleted))
+    back = Msg(2000, f.retract_text(18.97, (1381.03, 0.0)), at('2026-12-30T11:00:00'), us)
+    now = await run([back] + late + [old_note], 1381.03)
+    check('a later restart does nothing', now == 1381.03 and not sent and not deleted)
+    now = await run([back] + late + [dup, old_note], 1381.03)
+    check('a delete that failed is retried without booking again',
+          now == 1381.03 and not sent and deleted == [(PICCASO, 50)])
+    now = await run(late + [dup, old_note], 1399.0)
+    check('books that disagree are left alone', now == 1399.0 and not sent and not deleted)
+    now = await run([Msg(60, 'hi', at('2026-12-30T09:20:00'), us), old_note], 500.0)
+    check('the first, real booking is never touched', now == 500.0 and not sent and not deleted)
+
     # -- the restart report keeps its fixed start ----------------------------
     seen = []
     async def fake_since(client, since, summary=False, until=None):
@@ -422,7 +456,7 @@ async def main():
         return 'x'
     async def quiet(*a, **k):
         return 'x'
-    names = ('build_money_since', 'build_tally', 'fix_cashouts', 'book_correction',
+    names = ('build_money_since', 'build_tally', 'fix_cashouts', 'undo_double_correction',
              'probe_14', 'heart_confirmed', 'log_missed_clients', 'log_cycle')
     old = {n: getattr(f, n) for n in names}
     for n in names[1:]:
