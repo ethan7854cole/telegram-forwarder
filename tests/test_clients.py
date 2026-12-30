@@ -419,10 +419,10 @@ async def main():
     class Deep(Client):
         def iter_messages(self, entity, limit=None, search=None, offset_date=None):
             return Client.iter_messages(self, entity, limit)
-    old = Msg(1, f._ledger_line(70.0, (900.0, 430.0)), at('2026-12-18T04:38:00'), us)
+    old = Msg(1, f._ledger_line(60.0, (900.0, 430.0)), at('2026-12-18T04:38:00'), us)
     busy = [Msg(1000 - i, "✏️ x\n➕ Total In : 1,400.00$\n➖ Total Out: 500.00$",
-                at('2026-12-29T10:00:00'), us) for i in range(400)]
-    day = at('2026-12-30T11:20:00')
+                at('2026-12-30T11:15:00'), us) for i in range(400)]
+    day = at('2026-12-30T11:25:00')
     async def book(msgs, books, now=day):
         client = Deep({PICCASO: msgs})
         reset(client)
@@ -430,24 +430,28 @@ async def main():
         await f.book_late_out(client, now)
         return tuple(round(v, 2) for v in f.ledger_snapshot(PICCASO))
     got = await book(busy + [old], (1400.0, 500.0))
-    check('the late cashout is booked on Total Out only', got == (1400.0, 570.0), str(got))
+    check('the late cashout is booked on Total Out only', got == (1400.0, 560.0), str(got))
     check('one post, both totals, the tag and nobody else',
-          len(sent) == 1 and '570.00$' in sent[0][1] and '1,400.00$' in sent[0][1]
-          and '$Kimberly-Armes' in sent[0][1] and '@' not in sent[0][1], str(sent))
-    posted = Msg(2000, sent[0][1], at('2026-12-30T11:21:00'), us)
-    got = await book(busy + [posted] + busy + [old], (1400.0, 570.0))
+          len(sent) == 1 and '560.00$' in sent[0][1] and '1,400.00$' in sent[0][1]
+          and '$UnbotheredB' in sent[0][1] and '@' not in sent[0][1], str(sent))
+    posted = Msg(2000, sent[0][1], at('2026-12-30T11:26:00'), us)
+    got = await book(busy + [posted] + busy + [old], (1400.0, 560.0))
     check('a restart does not book it again, past 300 messages',
-          got == (1400.0, 570.0) and not sent)
+          got == (1400.0, 560.0) and not sent)
     got = await book(busy + [old], (1400.0, 499.0))
     check('books that disagree are left alone', got == (1400.0, 499.0) and not sent)
     got = await book(busy, (1400.0, 500.0))
     check('nothing is booked if the read stops short', got == (1400.0, 500.0) and not sent)
     got = await book(busy + [old], (1400.0, 500.0), at('2027-01-02T00:00:00'))
     check('and never after its day', got == (1400.0, 500.0) and not sent)
-    reset(Deep({}))
-    out = await logged(f.log_out_days, f._active_client)
-    check('reading the out days changes nothing', not sent and not dms and not reactions,
-          out)
+    G2 = MHLARRY
+    check('the 29 Dec 100 is his, the 70 is booked, and only those',
+          f.cashout_owner(None, G2, at('2026-12-29T02:39:00'), 100) == 'mine'
+          and f.cashout_confirmed_booked(None, at('2026-12-29T02:40:00'), G2, 70)
+          and not f.cashout_confirmed_booked(None, at('2026-12-28T02:40:00'), G2, 70)
+          and not f.cashout_confirmed_booked(None, at('2026-12-29T02:40:00'), G2, 100))
+    check('Dalton-Beard on 26 Dec is booked, not his',
+          f.cashout_confirmed_booked('Dalton-Beard-1', at('2026-12-26T11:22:00'), G2, 24))
 
     # -- the restart report keeps its fixed start ----------------------------
     seen = []
@@ -456,7 +460,7 @@ async def main():
         return 'x'
     async def quiet(*a, **k):
         return 'x'
-    names = ('build_money_since', 'build_tally', 'fix_cashouts', 'book_late_out', 'log_out_days',
+    names = ('build_money_since', 'build_tally', 'fix_cashouts', 'book_late_out', 
              'probe_14', 'heart_confirmed', 'log_missed_clients', 'log_cycle')
     old = {n: getattr(f, n) for n in names}
     for n in names[1:]:

@@ -8533,6 +8533,7 @@ BOOKING_EXTRA_GROUPS = [int(x) for x in os.getenv(
 CASHOUT_MINE = os.getenv('CASHOUT_MINE',
     'tdoherty90|Ryan-Torre|Gabereal13|Colette-Malaterre|misty-corner|reatha-brito'
     '|Zack-wambles'
+    '|-1003894781195:2026-12-29:100'
     '|-1004298140797:2026-12-04:90')
 CASHOUT_THEIRS = os.getenv('CASHOUT_THEIRS',
     'Johnny-hand-2|Genetta-Williams|Laura-Mingura|Jeanette-Enriquez'
@@ -8541,13 +8542,19 @@ CASHOUT_THEIRS = os.getenv('CASHOUT_THEIRS',
 
 
 # Cashouts the user has confirmed are booked on their group, whatever the
-# matcher found: TAG@YYYY-MM-DD (the day the crew paid it).
+# matcher found: TAG@YYYY-MM-DD (the day the crew paid it), or for an untagged
+# one SOURCE:YYYY-MM-DD:AMOUNT.
 CASHOUT_BOOKED = os.getenv('CASHOUT_BOOKED',
-    'thumper81@2026-12-16|Krista-Reule@2026-11-29')
+    'thumper81@2026-12-16|Krista-Reule@2026-11-29'
+    '|thumper81@2026-12-26|Dalton-Beard@2026-12-26'
+    '|-1003894781195:2026-12-29:70')
 
 
-def cashout_confirmed_booked(tag, at):
+def cashout_confirmed_booked(tag, at, src=None, amount=None):
     key = _tag_key(tag)
+    if not key and amount is not None and _payee_matches(
+            _payee_rules(CASHOUT_BOOKED), None, src, at, amount):
+        return True
     day = at.astimezone(LOCAL_TZ).strftime('%Y-%m-%d')
     for item in CASHOUT_BOOKED.split('|'):
         if '@' not in item:
@@ -8660,7 +8667,7 @@ async def build_money_since(client, since, summary=False, until=None):
                 if u['booked_to']:
                     booked.append(row)
                     continue
-                if cashout_confirmed_booked(u.get('tag'), u['at']):
+                if cashout_confirmed_booked(u.get('tag'), u['at'], u.get('src'), u['amount']):
                     booked.append(row[:5] + ('its group (confirmed by you)', None))
                     continue
                 owner = cashout_owner(u.get('tag'), u.get('src'), u['at'], u['amount'])
@@ -8864,12 +8871,14 @@ async def fix_cashouts(client):
         log(f"Krista booking failed, nothing booked: {e}")
 
 
-# One cashout Piccaso asked for while the cashout flow was stopped: the crew paid
-# it on 29 Dec 8:25 AM and it was never booked. The user said to book it
-# (2026-12-30). Once: any 70.00$ Out line since the request means it is done, the
-# read goes ALL the way back to the request, and after a day this never runs.
-LATE_OUT_GROUP, LATE_OUT_AMOUNT, LATE_OUT_TAG = -5350880041, 70.0, '$Kimberly-Armes'
-LATE_OUT_ASKED = datetime.fromisoformat('2026-12-29T01:39:00+00:00')
+# A cashout that never reached CHIME PICCASO's Total Out. They asked for it on
+# 5 Dec 12:04 AM and the crew paid it at 12:35; "/out-60" typed in the group took
+# 60.00$ OFF, and the "/out 60" that afternoon only undid that. The user said to
+# book it (2026-12-30). Once: any 60.00$ Out line since LATE_OUT_ASKED means it is
+# done, the read goes ALL the way back to it, and after a day this never runs.
+LATE_OUT_GROUP, LATE_OUT_AMOUNT = -5350880041, 60.0
+LATE_OUT_NOTE = 'Late booking: $UnbotheredB cashout of 05 Dec'
+LATE_OUT_ASKED = datetime.fromisoformat('2026-12-30T11:05:00+00:00')
 LATE_OUT_UNTIL = datetime.fromisoformat('2026-12-31T11:00:00+00:00')
 
 
@@ -8901,49 +8910,13 @@ async def book_late_out(client, now=None):
             return
         after = (before[0], before[1] + LATE_OUT_AMOUNT)
         if not await send_group(LATE_OUT_GROUP, _ledger_line(LATE_OUT_AMOUNT, after)
-                                + f"\n\n{LATE_OUT_TAG}"):
+                                + f"\n\n{LATE_OUT_NOTE}"):
             log("NOT posted - books unchanged")
             return
         ledger_commit(LATE_OUT_GROUP, after, " (late cashout booked)")
         log(f"Total Out {before[1]:,.2f} -> {after[1]:,.2f}")
     except Exception as e:
         log(f"failed: {e}")
-
-
-# Read-only: the days on which the two ends' Total Out moved by different sums,
-# logged as [OUT-DAY] so each gap can be traced to a cashout. (2026-12-30)
-OUT_DAYS = [(-1002335630148, -5580596463, '2026-12-02', '20'),
-            (-1002335630148, -5580596463, '2026-12-07', '130'),
-            (-1003894781195, -5350880041, '2026-12-05', '60')]
-
-
-async def log_out_days(client):
-    log = lambda m: print(f"🔎 [OUT-DAY] {m}", flush=True)
-    for source, target, day, figure in OUT_DAYS:
-        start = datetime.fromisoformat(day).replace(tzinfo=LOCAL_TZ)
-        end = start + timedelta(days=1)
-        for group in (source, target):
-            try:
-                entity = await _resolve_one(client, group)
-                rows = []
-                async for msg in client.iter_messages(
-                        entity, offset_date=end, limit=TALLY_SCAN_LIMIT):
-                    if msg.date < start:
-                        break
-                    text = ' '.join((msg.raw_text or '').split())
-                    if not (re.search(r'/out|Out = -|Total Out adjusted', text, re.I)
-                            or (parse_received_amount(text) is None
-                                and re.search(rf'(?<![\d.,]){figure}(?![\d,])', text))):
-                        continue
-                    who = 'bot' if getattr(msg, 'sender_id', None) == BOT_ID else 'other'
-                    rows.append(f"{msg.date.astimezone(LOCAL_TZ):%d %b %I:%M:%S %p} "
-                                f"{who} out={parse_totals(msg.raw_text or '')[1]} "
-                                f"{text[:110]}")
-                log(f"== {chat_name(group)} {day}: {len(rows)} rows")
-                for row in reversed(rows):
-                    log(row)
-            except Exception as e:
-                log(f"{chat_name(group)} {day} failed: {e}")
 
 
 async def probe_14(client):
@@ -9154,7 +9127,6 @@ async def boot_tally(client):
     await asyncio.sleep(TALLY_BOOT_DELAY)
     await fix_cashouts(client)
     await book_late_out(client)
-    await log_out_days(client)
     await probe_14(client)
     await heart_confirmed(client)
     await log_missed_clients(client)
